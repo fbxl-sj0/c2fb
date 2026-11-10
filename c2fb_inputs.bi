@@ -42,10 +42,12 @@ Private Sub InitializeC2fbBodyTranslationOptions( _
     options.keepUnresolvedDependencies = 0
     options.includeExistingBodies = 0
     options.includeHeaderInlineBodies = 0
-    options.includeHeaderInlineBodyNames = ""
+    options.includeHeaderBodyNames = ""
     options.includeIncludedCSourceBodies = 0
     options.assertionsStripped = 0
     options.assumeSingleThreadedAtomics = 0
+    options.atomicMutexRuntime = 0
+    options.assumeZeroStaticAggregates = 0
     options.targetProfile = targetProfile
     options.sourceLabel = ""
     options.sourceMapMode = sourceMapMode
@@ -323,9 +325,9 @@ Private Function ReadC2fbCommandModel( _
             modeName, argumentCount, request.genericBodyRequest, errorMessage) = 0 Then
             If request.genericBodyRequest.bodyRequest.inputShape = _
                C2FB_BODY_INPUT_TREE Then
-                usageText = "usage: c2fb translate-simple-generic-tree-c source-directory output-directory [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-included-c-source-bodies]"
+                usageText = "usage: c2fb translate-simple-generic-tree-c source-directory output-directory [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--target-profile=generic|sqlite] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-header-body=Name ...] [--include-included-c-source-bodies] [--assume-zero-static-aggregates]"
             Else
-                usageText = "usage: c2fb translate-simple-generic-c input.c output.bas [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-included-c-source-bodies] [--assume-single-threaded-atomics]"
+                usageText = "usage: c2fb translate-simple-generic-c input.c output.bas [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--target-profile=generic|sqlite] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-header-body=Name ...] [--include-included-c-source-bodies] [--assume-single-threaded-atomics] [--assume-zero-static-aggregates]"
             End If
             Return 0
         End If
@@ -359,7 +361,7 @@ Private Function ReadC2fbCommandModel( _
     Case "generic-header"
         request.kind = C2FB_COMMAND_GENERIC_HEADER
         usageText = "usage: c2fb generic-header input.h output.bi [@options.txt ...] [compiler] [preprocessor-options...] [-v [-v]] " & _
-            "[--c-include=Header.h ...] [--prefix=FbPrefix] [--type-map=CName=FbType ...] [--typedef-hint=CName ...] " & _
+            "[--c-include=Header.h ...] [--prefix=FbPrefix] [--type-map=CName=FbType ...] [--type-alignment=CName=Bytes ...] [--typedef-hint=CName ...] " & _
             "[--expand-type=CName ...] [--expand-macro=Pattern ...] [--no-expand-macro=Pattern ...] [--forward-decl=Pattern ...] " & _
             "[--no-inline-bodies] [--drop-inline-body=Pattern ...] [--drop-macro-body-scopes] [--force-inline-macro=Pattern ...] " & _
             "[--assume-integer-macro=Pattern ...] [--dynamic-macro-division=Pattern ...] " & _

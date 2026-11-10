@@ -21,6 +21,19 @@
         - C preprocessing, expression lowering, or output formatting.
 '/
 
+Private Sub ReportGenericBodyStageTiming( _
+    ByVal enabled As Long, ByVal stageName As String, _
+    ByRef stageStartedAt As Double _
+)
+    If enabled = 0 Then Exit Sub
+    Dim currentTime As Double = Timer
+    Dim elapsedSeconds As Double = currentTime - stageStartedAt
+    If elapsedSeconds < 0 Then elapsedSeconds += 86400
+    Print "c2fb: generic-body stage timing: " & stageName & _
+        " completed in " & Trim(Str(elapsedSeconds)) & " seconds"
+    stageStartedAt = currentTime
+End Sub
+
 Private Sub FilterExistingBodyCandidates( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -132,15 +145,15 @@ Private Sub FilterUnusedHeaderBodyCandidates( _
     ByRef catalog As C2fbProjectCatalog, _
     candidates() As C2fbBodyCandidateModel, ByVal candidateCount As Long, _
     ByVal includeHeaderInlineBodies As Long, _
-    ByVal includeHeaderInlineBodyNames As String _
+    ByVal includeHeaderBodyNames As String _
 )
     For i As Long = 0 To candidateCount - 1
         candidates(i).isHeaderRequired = 0
-        If candidates(i).isHeaderBody <> 0 AndAlso _
-           candidates(i).isHeaderInlineBody <> 0 Then
-            If includeHeaderInlineBodies <> 0 OrElse _
+        If candidates(i).isHeaderBody <> 0 Then
+            If (includeHeaderInlineBodies <> 0 AndAlso _
+                candidates(i).isHeaderInlineBody <> 0) OrElse _
                C2fbDelimitedNameListContains( _
-                   includeHeaderInlineBodyNames, candidates(i).name) <> 0 Then
+                   includeHeaderBodyNames, candidates(i).name) <> 0 Then
                 candidates(i).isHeaderRequired = -1
             End If
         End If
@@ -218,6 +231,7 @@ Private Sub TranslateCBodyFile( _
     Dim inputPath As String = request.inputPath
     Dim outputPath As String = request.outputPath
     Dim bodyOptions As C2fbBodyTranslationOptions = request.translationOptions
+    Dim stageStartedAt As Double = Timer
     Dim fbSourceDirectory As String = bodyOptions.fbSourceDirectory
     Dim keepUnresolvedDependencies As Long = _
         bodyOptions.keepUnresolvedDependencies
@@ -235,6 +249,8 @@ Private Sub TranslateCBodyFile( _
         bodyOptions.assumeSingleThreadedAtomics
     translation.body.atomicMutexRuntime = _
         bodyOptions.atomicMutexRuntime
+    translation.body.assumeZeroStaticAggregates = _
+        bodyOptions.assumeZeroStaticAggregates
     translation.sourceUnit.diagnosticState.currentSourceLocation.path = inputPath
     translation.sourceUnit.diagnosticState.currentSourceLocation.line = 0
     If sourceLabel <> "" Then translation.sourceUnit.diagnosticState.currentSourceLocation.path = sourceLabel
@@ -249,6 +265,8 @@ Private Sub TranslateCBodyFile( _
     translation.body.recordBindingCount = 0
     ResetCBodyCallbackTypesInContext(translation)
     IndexCBodyCallbackTypesFromCatalog(translation, catalog)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "FreeBASIC project catalog", stageStartedAt)
     ResetC2fbSymbolTableInContext(translation, 256)
     Dim rootSourcePath As String = inputPath
     If sourceLabel <> "" Then rootSourcePath = sourceLabel
@@ -261,23 +279,33 @@ Private Sub TranslateCBodyFile( _
     declarationScan.options.sourceOriginPrecision = bodyOptions.sourceOriginPrecision
     declarationScan.options.collectHeaderInlineBodies = _
         bodyOptions.includeHeaderInlineBodies
-    declarationScan.options.includeHeaderInlineBodyNames = _
-        bodyOptions.includeHeaderInlineBodyNames
+    declarationScan.options.includeHeaderBodyNames = _
+        bodyOptions.includeHeaderBodyNames
     declarationScan.options.collectIncludedCSourceBodies = _
         bodyOptions.includeIncludedCSourceBodies
     If CollectC2fbDeclarationsInSourceUnit( _
         translation.sourceUnit, declarationScan) = 0 Then _
         Return
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "C declaration scan", stageStartedAt)
     If translation.target.profile = C2FB_TARGET_GENERIC Then _
-        IndexGenericBodyEnumConstants(translation)
+        IndexGenericBodyEnumConstants( _
+            translation, -1, 0, bodyOptions.profileTimings)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "initial enum indexing", stageStartedAt)
     IndexCBodyTypeAliasesFromDeclarations(translation, catalog)
     IndexCBodyRecordsFromDeclarations(translation, catalog)
     IndexCBodyGeneratedSourceRecords(translation, catalog)
     ' Re-index typedef aliases after port record bindings are available.
     IndexCBodyTypeAliasesFromDeclarations(translation, catalog)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "type alias and record indexing", stageStartedAt)
     ' Enum expressions can use typedef ranks once the body aliases are known.
     If translation.target.profile = C2FB_TARGET_GENERIC Then _
-        IndexGenericBodyEnumConstants(translation)
+        IndexGenericBodyEnumConstants( _
+            translation, 0, 0, bodyOptions.profileTimings, 1)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "enum resolution after aliases", stageStartedAt)
     IndexCBodyProceduresFromDeclarations(translation, catalog)
     AddCBodyCallableSymbols( _
         translation, catalog, _
@@ -285,7 +313,16 @@ Private Sub TranslateCBodyFile( _
         catalog.callableNameCount)
     BuildCBodyRecordStaticInitializerBindings(translation, catalog)
     IndexCBodyExternalObjectsFromDeclarations(translation, catalog)
-
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "procedure and object indexing", stageStartedAt)
+    ' Array-valued file-scope objects can complete countof expressions used
+    ' by earlier enum members, so retry unresolved values once storage extents
+    ' are available.
+    If translation.target.profile = C2FB_TARGET_GENERIC Then _
+        IndexGenericBodyEnumConstants( _
+            translation, 0, 0, bodyOptions.profileTimings, 2)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "enum resolution after object extents", stageStartedAt)
     Dim candidates() As C2fbBodyCandidateModel
     ReDim candidates(0 To INITIAL_BODY_CANDIDATE_CAPACITY - 1)
     Dim candidateCount As Long = 0
@@ -298,8 +335,8 @@ Private Sub TranslateCBodyFile( _
     bodyScan.options.sourceOriginPrecision = bodyOptions.sourceOriginPrecision
     bodyScan.options.collectHeaderInlineBodies = _
         bodyOptions.includeHeaderInlineBodies
-    bodyScan.options.includeHeaderInlineBodyNames = _
-        bodyOptions.includeHeaderInlineBodyNames
+    bodyScan.options.includeHeaderBodyNames = _
+        bodyOptions.includeHeaderBodyNames
     bodyScan.options.collectIncludedCSourceBodies = _
         bodyOptions.includeIncludedCSourceBodies
     Dim scanner As C2fbFunctionScanner
@@ -309,7 +346,7 @@ Private Sub TranslateCBodyFile( _
     Dim sourceItem As C2fbSourceItemModel
     While NextC2fbSourceItem(translation.sourceUnit, scanner, sourceItem) <> 0
         If sourceItem.declaration.isFunctionDefinition = 0 Then Continue While
-        Dim functionName As String = ""
+        Dim functionName As String = sourceItem.declaration.sourceName
         Dim procedureBinding As C2fbProcedureBindingModel
         translation.sourceUnit.diagnosticState.currentSourceLocation.path = sourceItem.declaration.sourceSpan.startLocation.path
         translation.sourceUnit.diagnosticState.currentSourceLocation.line = sourceItem.declaration.sourceSpan.startLocation.line
@@ -318,10 +355,23 @@ Private Sub TranslateCBodyFile( _
             translation.sourceUnit.diagnosticState.diagnosticCount
         translation.sourceUnit.diagnosticState.suppressWarningConsole = _
             sourceItem.declaration.isHeaderBody
-        Dim implementation As String = BuildSimpleProcedure( _
-            translation, catalog, sourceItem, functionName, _
-            catalog.callableNames(), catalog.callableNameCount, _
-            procedureBinding)
+        Dim functionStartedAt As Double = Timer
+        Dim isExcluded As Long = GenericProcedureExcludedInPolicy( _
+            translation.genericC.policy, functionName)
+        Dim implementation As String
+        If isExcluded <> 0 Then
+            ReportGenericBodyStageTiming( _
+                bodyOptions.profileTimings, _
+                "excluded function " & functionName, functionStartedAt)
+        Else
+            implementation = BuildSimpleProcedure( _
+                translation, catalog, sourceItem, functionName, _
+                catalog.callableNames(), catalog.callableNameCount, _
+                procedureBinding)
+            ReportGenericBodyStageTiming( _
+                bodyOptions.profileTimings, _
+                "function " & functionName, functionStartedAt)
+        End If
         translation.sourceUnit.diagnosticState.suppressWarningConsole = 0
         Dim functionDiagnosticCount As Long = _
             translation.sourceUnit.diagnosticState.diagnosticCount - diagnosticStart
@@ -351,8 +401,7 @@ Private Sub TranslateCBodyFile( _
             candidates(candidateCount).isHeaderBody = sourceItem.declaration.isHeaderBody
             candidates(candidateCount).isHeaderInlineBody = _
                 CBodyDeclarationHasInlineSpecifier(sourceItem.declaration)
-            If GenericProcedureExcludedInPolicy( _
-                translation.genericC.policy, functionName) <> 0 Then
+            If isExcluded <> 0 Then
                 candidates(candidateCount).source = ""
                 candidates(candidateCount).skipMessage = _
                     "excluded by --exclude-proc"
@@ -367,6 +416,8 @@ Private Sub TranslateCBodyFile( _
         End If
     Wend
     CloseC2fbFunctionScanner(scanner)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "function scanning and lowering", stageStartedAt)
 
     For entryIndex As Long = 0 To candidateCount - 1
         Dim index As Long = _
@@ -393,10 +444,12 @@ Private Sub TranslateCBodyFile( _
         FilterUnusedHeaderBodyCandidates( _
             translation, catalog, candidates(), candidateCount, _
             bodyOptions.includeHeaderInlineBodies, _
-            bodyOptions.includeHeaderInlineBodyNames)
+            bodyOptions.includeHeaderBodyNames)
     If keepUnresolvedDependencies = 0 Then _
         FilterCBodyDependencies( _
             translation, catalog, candidates(), candidateCount)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "candidate dependency filtering", stageStartedAt)
 
     For candidateIndex As Long = 0 To candidateCount - 1
         Dim symbolIndex As Long = CBodyProcedureIndex( _
@@ -447,6 +500,8 @@ Private Sub TranslateCBodyFile( _
     candidateFile.assertionsStripped = assertionsStripped
     WriteC2fbBodyCandidateFile( _
         translation, catalog, candidateFile, candidates(), candidateCount)
+    ReportGenericBodyStageTiming( _
+        bodyOptions.profileTimings, "candidate output", stageStartedAt)
 End Sub
 
 /' end of c2fb_body_pipeline.bi '/

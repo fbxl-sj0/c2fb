@@ -688,8 +688,24 @@ Private Function CBodyCallbackTypesCompatibleInContext( _
     Dim rightCallback As Long = CBodyCallbackIndexInContext(translation, rightType)
     If leftCallback < 0 OrElse rightCallback < 0 Then
         If leftCallback >= 0 OrElse rightCallback >= 0 Then Return 0
-        Return CInt(LCase(NormalizeFbBodyType(catalog, leftType)) = _
-                    LCase(NormalizeFbBodyType(catalog, rightType))) * -1
+        Dim normalizedLeftType As String = _
+            NormalizeFbBodyType(catalog, leftType)
+        Dim normalizedRightType As String = _
+            NormalizeFbBodyType(catalog, rightType)
+        If LCase(normalizedLeftType) = LCase(normalizedRightType) Then Return -1
+
+        ' Different FreeBASIC spellings can represent the same C integer ABI
+        ' type, for example UInteger and CULong for size_t on LP64 targets.
+        Dim leftWidth As Long = _
+            SimpleIntegerWidthInBits(catalog, normalizedLeftType)
+        Dim rightWidth As Long = _
+            SimpleIntegerWidthInBits(catalog, normalizedRightType)
+        If leftWidth > 0 AndAlso leftWidth = rightWidth AndAlso _
+           SimpleArithmeticTypeIsUnsigned( _
+               catalog, normalizedLeftType) = _
+           SimpleArithmeticTypeIsUnsigned( _
+               catalog, normalizedRightType) Then Return -1
+        Return 0
     End If
 
     With translation.body.callbacks(leftCallback)

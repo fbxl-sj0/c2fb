@@ -392,15 +392,111 @@ Declare Sub EmitGenericTypedefFromText( _
     ByRef conversionSummary As C2fbConversionSummaryModel, ByVal passKind As C2fbGenericHeaderDeclarationPassKind _
 )
 
-Private Function GenericTypedefNeedsCompleteRecordReturn( _
+Private Function GenericTypedefAlignmentValue( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal declaration As String, ByVal sourceType As String, _
+    ByVal aliasName As String, _
+    ByRef ignoredAlignment As Long _
+) As Long
+    ignoredAlignment = 0
+    Dim requestedAlignment As Long
+    If ParseC2fbAlignmentAttributes( _
+        declaration, requestedAlignment) = 0 Then Return 0
+
+    If requestedAlignment = 0 Then
+        Dim sourceTypeTokens() As String
+        Dim sourceTypeTokenCount As Long
+        TokenizeCDeclaration(sourceType, sourceTypeTokens(), sourceTypeTokenCount)
+        For tokenIndex As Long = 0 To sourceTypeTokenCount - 1
+            Dim aliasIndex As Long = GenericHeaderTypeAliasIndexInHeader( _
+                translation.genericC.header, sourceTypeTokens(tokenIndex), 0)
+            If aliasIndex >= 0 Then
+                requestedAlignment = _
+                    translation.genericC.header.headerTypeAliases(aliasIndex).alignmentValue
+                If requestedAlignment > 0 Then Return requestedAlignment
+            End If
+        Next
+    End If
+    If requestedAlignment = 0 Then _
+        requestedAlignment = GenericTypeOverrideAlignmentInPolicy( _
+            translation.genericC.policy, aliasName)
+    If requestedAlignment = 0 Then Return 0
+
+    Dim naturalAlignment As Long = _
+        GenericHeaderAlignmentOfTypeInBytes(translation, sourceType)
+    If naturalAlignment > 0 AndAlso requestedAlignment < naturalAlignment Then
+        ignoredAlignment = -1
+        Return 0
+    End If
+    If naturalAlignment = requestedAlignment Then Return 0
+    Return requestedAlignment
+End Function
+
+Private Function GenericTypedefUsesUnemittedAlias( _
+    ByRef translation As C2fbTranslationContext, _
+    sourceTokens() As String, ByVal sourceTokenCount As Long, _
+    ByVal aliasName As String, ByVal functionType As String _
+) As Long
+    Dim functionTokens() As String
+    Dim functionTokenCount As Long
+    TokenizeCDeclaration(functionType, functionTokens(), functionTokenCount)
+    If functionTokenCount = 0 Then Return 0
+
+    For tokenIndex As Long = 0 To sourceTokenCount - 1
+        If sourceTokens(tokenIndex) = aliasName Then Continue For
+        Dim aliasIndex As Long = GenericHeaderTypeAliasIndexInHeader( _
+            translation.genericC.header, sourceTokens(tokenIndex), 0)
+        If aliasIndex < 0 Then Continue For
+        If translation.genericC.header.headerTypeAliases(aliasIndex).emitted <> 0 Then _
+            Continue For
+        Dim freeBasicName As String = _
+            translation.genericC.header.headerTypeAliases(aliasIndex).freeBasicName
+        If freeBasicName = "" Then Continue For
+        For functionTokenIndex As Long = 0 To functionTokenCount - 1
+            If functionTokens(functionTokenIndex) <> freeBasicName AndAlso _
+               functionTokens(functionTokenIndex) <> sourceTokens(tokenIndex) Then _
+                Continue For
+            Return -1
+        Next
+    Next
+    Return 0
+End Function
+
+Private Function GenericTypedefUsesRecordByValue( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal functionType As String _
+) As Long
+    Dim functionTokens() As String
+    Dim functionTokenCount As Long
+    TokenizeCDeclaration(functionType, functionTokens(), functionTokenCount)
+    If functionTokenCount = 0 Then Return 0
+
+    For aliasIndex As Long = 0 To _
+        translation.genericC.header.headerTypeAliasCount - 1
+        With translation.genericC.header.headerTypeAliases(aliasIndex)
+            If .freeBasicName = "" OrElse _
+               GenericHeaderTypeAliasStorageTypeInHeader( _
+                    translation.genericC.header, .freeBasicName, 0) <> "Record" Then _
+                Continue For
+            For tokenIndex As Long = 0 To functionTokenCount - 1
+                If functionTokens(tokenIndex) <> .freeBasicName Then Continue For
+                If tokenIndex + 1 < functionTokenCount AndAlso _
+                   functionTokens(tokenIndex + 1) = "Ptr" Then Continue For
+                Return -1
+            Next
+        End With
+    Next
+    Return 0
+End Function
+
+Private Function GenericTypedefNeedsRecordDependentDeclaration( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, tokens() As String, _
-    ByVal tokenCount As Long _
+    ByVal tokenCount As Long, _
+    ByVal passKind As C2fbGenericHeaderDeclarationPassKind _
 ) As Long
     If tokenCount < 3 OrElse tokenCount >= MAX_TYPE_WORDS Then Return 0
 
-    ' Only function declarators can need to wait until record emission. Avoid
-    ' callback and declarator parsing for the much more common scalar aliases.
     Dim hasFunctionDeclarator As Long = 0
     For tokenIndex As Long = 1 To tokenCount - 1
         If tokens(tokenIndex) = "(" Then
@@ -408,33 +504,69 @@ Private Function GenericTypedefNeedsCompleteRecordReturn( _
             Exit For
         End If
     Next
-    If hasFunctionDeclarator = 0 Then Return 0
-
-    Dim callbackResult As C2fbCallbackTypeResultModel
-    ResolveCBodyCallbackTypeInContext( _
-        translation, catalog, tokens(), 1, tokenCount - 1, _
-        callbackResult, 0, C2FB_TYPE_MAPPING_GENERIC_HEADER)
     Dim functionType As String
-    If callbackResult.status = C2FB_CALLBACK_TYPE_CONVERTED Then
-        functionType = CBodyCallbackDeclarationInContext( _
-            translation, callbackResult.freeBasicType)
-    ElseIf callbackResult.status = C2FB_CALLBACK_TYPE_NOT_CALLBACK Then
-        Dim aliasName As String
-        functionType = GenericFunctionTypeFromTypedef( _
-            translation, catalog, tokens(), tokenCount, aliasName)
+    Dim aliasName As String
+    If hasFunctionDeclarator <> 0 Then
+        Dim callbackResult As C2fbCallbackTypeResultModel
+        ResolveCBodyCallbackTypeInContext( _
+            translation, catalog, tokens(), 1, tokenCount - 1, _
+            callbackResult, 0, C2FB_TYPE_MAPPING_GENERIC_HEADER)
+        If callbackResult.status = C2FB_CALLBACK_TYPE_CONVERTED Then
+            aliasName = callbackResult.callbackName
+            functionType = CBodyCallbackDeclarationInContext( _
+                translation, callbackResult.freeBasicType)
+        ElseIf callbackResult.status = C2FB_CALLBACK_TYPE_NOT_CALLBACK Then
+            functionType = GenericFunctionTypeFromTypedef( _
+                translation, catalog, tokens(), tokenCount, aliasName)
+        End If
+    Else
+        Dim lastToken As Long = tokenCount - 1
+        If tokens(lastToken) = ";" Then lastToken -= 1
+        For tokenIndex As Long = lastToken To 1 Step -1
+            If IsIdentifierToken(tokens(tokenIndex)) <> 0 Then
+                aliasName = tokens(tokenIndex)
+                Exit For
+            End If
+        Next
     End If
-    If functionType = "" Then Return 0
+    If aliasName = "" Then Return 0
+    Dim aliasIndex As Long = GenericHeaderTypeAliasIndexInHeader( _
+        translation.genericC.header, aliasName, 0)
+    If aliasIndex < 0 Then Return 0
+    If passKind = C2FB_GENERIC_HEADER_PASS_EMIT_TYPEDEFS_AFTER_RECORDS Then
+        Return translation.genericC.header.headerTypeAliases( _
+            aliasIndex).deferredAfterRecords
+    End If
 
-    Dim returnTypeStart As Long = 0
-    For position As Long = 1 To Len(functionType) - 3
-        If Mid(functionType, position, 4) = " As " Then _
-            returnTypeStart = position + 4
-    Next
-    If returnTypeStart = 0 Then Return 0
-    Dim returnType As String = Trim(Mid(functionType, returnTypeStart))
-    If Left(returnType, 6) = "Const " Then returnType = Mid(returnType, 7)
-    Return CInt(GenericHeaderTypeAliasStorageTypeInHeader( _
-        translation.genericC.header, returnType, 0) = "Record") * -1
+    Dim typeText As String = functionType
+    If hasFunctionDeclarator = 0 Then _
+        typeText = translation.genericC.header.headerTypeAliases( _
+            aliasIndex).baseType
+    Dim hasRecordByValueReturn As Long = 0
+    If hasFunctionDeclarator <> 0 AndAlso functionType <> "" Then
+        Dim returnTypeStart As Long = 0
+        For position As Long = 1 To Len(functionType) - 3
+            If Mid(functionType, position, 4) = " As " Then _
+                returnTypeStart = position + 4
+        Next
+        If returnTypeStart > 0 Then
+            Dim returnType As String = Trim(Mid(functionType, returnTypeStart))
+            If Left(returnType, 6) = "Const " Then returnType = Mid(returnType, 7)
+            hasRecordByValueReturn = CInt( _
+                GenericHeaderTypeAliasStorageTypeInHeader( _
+                    translation.genericC.header, returnType, 0) = "Record") * -1
+        End If
+    End If
+    Dim needsRecordDependentDeclaration As Long = CInt( _
+        hasRecordByValueReturn <> 0 OrElse _
+        (hasFunctionDeclarator <> 0 AndAlso _
+         GenericTypedefUsesRecordByValue(translation, functionType) <> 0) OrElse _
+        GenericTypedefUsesUnemittedAlias( _
+            translation, tokens(), tokenCount, aliasName, typeText) <> 0) * -1
+    If needsRecordDependentDeclaration <> 0 Then _
+        translation.genericC.header.headerTypeAliases( _
+            aliasIndex).deferredAfterRecords = -1
+    Return needsRecordDependentDeclaration
 End Function
 
 Private Sub EmitGenericTypedef( _
@@ -642,13 +774,13 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
     ByVal passKind As C2fbGenericHeaderDeclarationPassKind _
 )
     If tokenCount = 0 OrElse tokens(0) <> "typedef" Then Exit Sub
-    Dim needsCompleteRecordReturn As Long = _
-        GenericTypedefNeedsCompleteRecordReturn( _
-            translation, catalog, tokens(), tokenCount)
+    Dim needsDeferredDeclaration As Long = _
+        GenericTypedefNeedsRecordDependentDeclaration( _
+            translation, catalog, tokens(), tokenCount, passKind)
     If passKind = C2FB_GENERIC_HEADER_PASS_EMIT_TYPEDEFS AndAlso _
-       needsCompleteRecordReturn <> 0 Then Exit Sub
+       needsDeferredDeclaration <> 0 Then Exit Sub
     If passKind = C2FB_GENERIC_HEADER_PASS_EMIT_TYPEDEFS_AFTER_RECORDS AndAlso _
-       needsCompleteRecordReturn = 0 Then Exit Sub
+       needsDeferredDeclaration = 0 Then Exit Sub
     If tokenCount < 3 OrElse tokenCount >= MAX_TYPE_WORDS Then
         ReportGenericTypedefSkipped(translation, outputFile, declaration, conversionSummary, passKind)
         Exit Sub
@@ -868,6 +1000,10 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
         tokens(), tokenCount, aliasName)
     Dim characterKind As Long = GenericHeaderCCharacterKindInType( _
         translation, typedefSourceType)
+    Dim ignoredTypedefAlignment As Long
+    Dim typedefAlignment As Long = GenericTypedefAlignmentValue( _
+        translation, declaration, typedefSourceType, aliasName, _
+        ignoredTypedefAlignment)
     Dim typedefStringMode As Long = GenericStringOverrideModeInPolicy( _
         translation.genericC.policy, aliasName)
     If typedefStringMode = 0 Then _
@@ -890,6 +1026,7 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
     Dim aliasIndex As Long = GenericHeaderTypeAliasIndexInHeader(translation.genericC.header, aliasName)
     Dim freeBasicName As String
     If canExpandAlias <> 0 AndAlso isFunctionAlias = 0 AndAlso _
+       typedefAlignment = 0 AndAlso _
        GenericTypedefExpansionRequestedInPolicy( _
            translation.genericC.policy, aliasName) <> 0 Then
         If aliasIndex >= 0 Then
@@ -899,6 +1036,7 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
             translation.genericC.header.headerTypeAliases(aliasIndex).baseType = ""
             translation.genericC.header.headerTypeAliases(aliasIndex).characterKind = characterKind
             translation.genericC.header.headerTypeAliases(aliasIndex).isFunction = 0
+            translation.genericC.header.headerTypeAliases(aliasIndex).alignmentValue = 0
             translation.genericC.header.headerTypeAliases(aliasIndex).emitted = -1
             If translation.genericC.header.headerTypeAliases(aliasIndex).isForward <> 0 Then _
                 translation.genericC.header.headerTypeAliases(aliasIndex).isForward = 0
@@ -916,6 +1054,8 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
            translation.genericC.header.headerTypeAliases(aliasIndex).emitted <> 0 Then Exit Sub
         freeBasicName = translation.genericC.header.headerTypeAliases(aliasIndex).freeBasicName
         translation.genericC.header.headerTypeAliases(aliasIndex).baseType = freeBasicType
+        translation.genericC.header.headerTypeAliases(aliasIndex).alignmentValue = _
+            typedefAlignment
         If isFunctionAlias <> 0 Then
             translation.genericC.header.headerTypeAliases(aliasIndex).isFunction = -1
             translation.genericC.header.headerTypeAliases(aliasIndex).functionPointerDepth = _
@@ -939,7 +1079,8 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
         outputNameCount += 1
         RecordGenericHeaderTypeAliasInHeader( _
             translation.genericC.header, aliasName, freeBasicName, freeBasicType, 0, 0, 0, 0, "", _
-            isFunctionAlias, 0, "", characterKind, functionPointerDepth)
+            isFunctionAlias, 0, "", characterKind, functionPointerDepth, _
+            typedefAlignment)
         aliasIndex = GenericHeaderTypeAliasIndexInHeader(translation.genericC.header, aliasName)
     End If
     If passKind = C2FB_GENERIC_HEADER_PASS_EMIT_TYPEDEFS OrElse _
@@ -947,8 +1088,13 @@ Private Sub EmitGenericTypedefSingleWithTokens( _
         Dim typeAlias As C2fbTypeAliasBindingModel
         typeAlias.freeBasicName = freeBasicName
         typeAlias.targetType = freeBasicType
+        typeAlias.alignmentValue = typedefAlignment
         WriteGenericTypeAliasWithGuardsInPolicy( _
             translation.genericC.policy, outputFile, aliasName, typeAlias)
+        If ignoredTypedefAlignment <> 0 Then _
+            WriteC2fbOutputLine( _
+                outputFile, "' c2fb typedef-alignment-not-represented: " & _
+                    aliasName)
         If aliasIndex >= 0 Then _
             MarkGenericHeaderTypeAliasEmittedInHeader(translation.genericC.header, aliasName, 0)
     End If

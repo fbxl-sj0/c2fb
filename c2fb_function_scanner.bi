@@ -36,6 +36,9 @@
 
 Private Const MAX_C2FB_FUNCTION_CONDITIONAL_DEPTH As Long = 256
 Private Const MAX_C2FB_NESTED_TAG_DEPTH As Long = 16
+Private Declare Function IsIncludedPreprocessedCSource( _
+    ByVal sourcePath As String _
+) As Long
 
 Private Type C2fbFunctionScannerBranchStateModel
     declaration As String
@@ -504,7 +507,7 @@ Private Sub InitializeC2fbDeclarationScanRequest( _
     request.options.sourceOriginPrecision = C2FB_SOURCE_ORIGIN_LINES_AVAILABLE
     request.options.collectLibraryPragmas = C2FB_LIBRARY_PRAGMAS_IGNORE
     request.options.collectHeaderInlineBodies = 0
-    request.options.includeHeaderInlineBodyNames = ""
+    request.options.includeHeaderBodyNames = ""
     request.options.collectIncludedCSourceBodies = 0
 End Sub
 
@@ -560,8 +563,8 @@ Private Function ConfigureC2fbFunctionScannerSettings( _
     settings.retainFunctionBodies = 0
     settings.collectHeaderInlineBodies = _
         request.options.collectHeaderInlineBodies
-    settings.includeHeaderInlineBodyNames = _
-        request.options.includeHeaderInlineBodyNames
+    settings.includeHeaderBodyNames = _
+        request.options.includeHeaderBodyNames
     settings.collectIncludedCSourceBodies = _
         request.options.collectIncludedCSourceBodies
     settings.recognizeCLinkageBlocks = 0
@@ -659,6 +662,65 @@ Private Function C2fbScannerHasSourceLineLocations( _
         C2FB_SOURCE_ORIGIN_LINES_AVAILABLE)
 End Function
 
+Private Function C2fbScannedDeclarationIsNoReturn( _
+    ByVal declarationText As String _
+) As Long
+    Dim loweredDeclaration As String = LCase(declarationText)
+    Dim attributePosition As Long = InStr(loweredDeclaration, "__attribute")
+    If attributePosition > 0 AndAlso _
+       InStr(attributePosition, loweredDeclaration, "noreturn") > 0 Then _
+        Return -1
+    Dim declspecPosition As Long = InStr(loweredDeclaration, "__declspec")
+    If declspecPosition > 0 AndAlso _
+       InStr(declspecPosition, loweredDeclaration, "noreturn") > 0 Then _
+        Return -1
+
+    Dim tokens() As String
+    Dim tokenCount As Long = 0
+    TokenizeCDeclaration(declarationText, tokens(), tokenCount)
+    For tokenIndex As Long = 0 To tokenCount - 1
+        Dim loweredToken As String = LCase(tokens(tokenIndex))
+        Select Case loweredToken
+        Case "_noreturn", "__noreturn", "__noreturn__"
+            Return -1
+        End Select
+
+        If loweredToken = "__attribute__" OrElse _
+           loweredToken = "__attribute" OrElse loweredToken = "__declspec" Then
+            Dim openPosition As Long = tokenIndex + 1
+            If openPosition > tokenCount - 1 OrElse _
+               tokens(openPosition) <> "(" Then Continue For
+            Dim depth As Long = 0
+            For attributeToken As Long = openPosition To tokenCount - 1
+                Select Case tokens(attributeToken)
+                Case "(": depth += 1
+                Case ")":
+                    depth -= 1
+                    If depth = 0 Then Exit For
+                Case Else
+                    Select Case LCase(tokens(attributeToken))
+                    Case "noreturn", "_noreturn", "__noreturn", "__noreturn__"
+                        Return -1
+                    End Select
+                End Select
+            Next
+        ElseIf tokens(tokenIndex) = "[" AndAlso _
+               tokenIndex < tokenCount - 1 AndAlso _
+               tokens(tokenIndex + 1) = "[" Then
+            For attributeToken As Long = tokenIndex + 2 To tokenCount - 1
+                If tokens(attributeToken) = "]" AndAlso _
+                   attributeToken < tokenCount - 1 AndAlso _
+                   tokens(attributeToken + 1) = "]" Then Exit For
+                Select Case LCase(tokens(attributeToken))
+                Case "noreturn", "_noreturn", "__noreturn", "__noreturn__"
+                    Return -1
+                End Select
+            Next
+        End If
+    Next
+    Return 0
+End Function
+
 Private Function ParseScannedCFunctionDeclaration( _
     ByRef sourceUnit As C2fbSourceUnitStateModel, _
     ByRef scanner As C2fbFunctionScanner, _
@@ -689,6 +751,8 @@ Private Function ParseScannedCFunctionDeclaration( _
     sourceItem.declaration.functionDeclaration = functionDeclaration
     sourceItem.declaration.entryKind = C2FB_DECLARATION_FUNCTION
     sourceItem.declaration.isFunctionDefinition = isDefinition
+    sourceItem.declaration.isNoReturn = _
+        C2fbScannedDeclarationIsNoReturn(sourceText)
     sourceItem.declaration.isConditional = _
         CInt(scanner.conditionalDepth <> 0)
     sourceItem.declaration.tokenCount = declarationTokenCount
@@ -726,7 +790,7 @@ Private Function ParseScannedCFunctionDeclaration( _
         scanner.options.sourceMapMode <> C2FB_SOURCE_MAP_DISABLED AndAlso _
         scanner.currentSourceIsRoot = 0 AndAlso _
         Not (scanner.options.collectIncludedCSourceBodies <> 0 AndAlso _
-             Right(LCase(scanner.currentSourcePath), 2) = ".c"))
+             IsIncludedPreprocessedCSource(scanner.currentSourcePath) <> 0))
     sourceItem.body = ""
     Return -1
 End Function
@@ -816,11 +880,17 @@ Private Sub SetC2fbScannedRecordModel( _
         entry.unsupported = -1
     If tailAlignment <> 0 Then
         If entry.isTypedef <> 0 AndAlso entry.recordAlias <> "" AndAlso _
-           (entry.recordTag = "" OrElse entry.recordAlias <> entry.recordTag) AndAlso _
            tailPartCount = 1 Then
-            ' FreeBASIC cannot raise a typedef's alignment without also raising
-            ' its SizeOf. Keep the usable alias and report the dropped property.
-            entry.ignoredTypedefAlignment = -1
+            If entry.recordTag = "" OrElse entry.recordAlias = entry.recordTag Then
+                ' The typedef is the record's public type, so its alignment
+                ' belongs on the backing record layout itself.
+                If tailAlignment > entry.recordAlignment Then _
+                    entry.recordAlignment = tailAlignment
+            Else
+                ' A distinct C typedef may raise alignment without changing
+                ' the underlying record's size.
+                entry.typedefAlignment = tailAlignment
+            End If
         Else
             entry.unsupported = -1
         End If
@@ -867,6 +937,35 @@ Private Sub AppendC2fbLibraryPragmaInSourceUnit( _
     sourceUnit.libraryPragmas(sourceUnit.libraryPragmaCount).sourceLocation = sourceLocation
     sourceUnit.libraryPragmaCount += 1
 End Sub
+
+Private Function IsC2fbDiagnosticPragma( _
+    ByVal directiveText As String _
+) As Long
+    ' GCC and Clang diagnostic pragmas affect warnings, not generated code.
+    Dim normalizedDirective As String = LCase(Trim(directiveText))
+    Dim gccPrefix As String = "pragma gcc diagnostic"
+    Dim clangPrefix As String = "pragma clang diagnostic"
+    If Left(normalizedDirective, Len(gccPrefix)) = gccPrefix Then
+        If Len(normalizedDirective) = Len(gccPrefix) OrElse _
+           IsSpaceByte(Asc(normalizedDirective, Len(gccPrefix) + 1)) <> 0 Then _
+            Return -1
+    End If
+    If Left(normalizedDirective, Len(clangPrefix)) = clangPrefix Then
+        If Len(normalizedDirective) = Len(clangPrefix) OrElse _
+           IsSpaceByte(Asc(normalizedDirective, Len(clangPrefix) + 1)) <> 0 Then _
+            Return -1
+    End If
+    Return 0
+End Function
+
+Private Function IsIncludedPreprocessedCSource(ByVal sourcePath As String) As Long
+    ' Bison and Flex line markers retain their source suffix after C preprocessing.
+    Dim normalizedPath As String = LCase(sourcePath)
+    If Right(normalizedPath, 2) = ".c" OrElse _
+       Right(normalizedPath, 2) = ".y" OrElse _
+       Right(normalizedPath, 2) = ".l" Then Return -1
+    Return 0
+End Function
 
 Private Function NextC2fbSourceItem( _
     ByRef sourceUnit As C2fbSourceUnitStateModel, _
@@ -1040,7 +1139,8 @@ Private Function NextC2fbSourceItem( _
                             sourceUnit, libraryName, _
                             sourceUnit.diagnosticState.currentSourceLocation)
                 End If
-                If scanner.insideFunction <> 0 Then _
+                If scanner.insideFunction <> 0 AndAlso _
+                   IsC2fbDiagnosticPragma(directiveText) = 0 Then _
                     sourceItem.declaration.hasDirectives = -1
                 If scanner.recordOpen <> 0 Then
                     If scanner.recordClosed <> 0 Then
@@ -1195,20 +1295,20 @@ Private Function NextC2fbSourceItem( _
                 Dim isIncludedCSourceBody As Long = CInt( _
                     scanner.currentSourceIsRoot = 0 AndAlso _
                     scanner.options.collectIncludedCSourceBodies <> 0 AndAlso _
-                    Right(LCase(scanner.currentSourcePath), 2) = ".c") * -1
-                Dim selectedHeaderInlineBody As Long = 0
-                If scanner.options.includeHeaderInlineBodyNames <> "" AndAlso _
+                    IsIncludedPreprocessedCSource( _
+                        scanner.currentSourcePath) <> 0) * -1
+                Dim selectedHeaderBody As Long = 0
+                If scanner.options.includeHeaderBodyNames <> "" AndAlso _
                    scanner.options.sourceMapMode <> C2FB_SOURCE_MAP_DISABLED AndAlso _
                    scanner.currentSourceIsRoot = 0 AndAlso _
-                   isIncludedCSourceBody = 0 AndAlso _
-                   declarationIsInline <> 0 AndAlso declarationIsStatic = 0 Then
-                    Dim headerInlinePrototype As C2fbSourceItemModel
+                   isIncludedCSourceBody = 0 Then
+                    Dim headerBodyPrototype As C2fbSourceItemModel
                     If ParseScannedCFunctionDeclaration( _
-                        sourceUnit, scanner, headerInlinePrototype, _
+                        sourceUnit, scanner, headerBodyPrototype, _
                         scanner.declaration, 0) <> 0 Then
-                        selectedHeaderInlineBody = C2fbDelimitedNameListContains( _
-                            scanner.options.includeHeaderInlineBodyNames, _
-                            headerInlinePrototype.declaration.sourceName)
+                        selectedHeaderBody = C2fbDelimitedNameListContains( _
+                            scanner.options.includeHeaderBodyNames, _
+                            headerBodyPrototype.declaration.sourceName)
                     End If
                 End If
                 Dim sourceDefinesBody As Long = CInt( _
@@ -1218,7 +1318,7 @@ Private Function NextC2fbSourceItem( _
                     declarationIsStatic <> 0 OrElse _
                     (scanner.options.collectHeaderInlineBodies <> 0 AndAlso _
                      declarationIsInline <> 0) OrElse _
-                    selectedHeaderInlineBody <> 0)
+                    selectedHeaderBody <> 0)
                 Dim functionFound As Long = 0
                 Dim headerPrototypeFound As Long = 0
                 If scanner.options.collectFunctionDefinitions <> 0 AndAlso _

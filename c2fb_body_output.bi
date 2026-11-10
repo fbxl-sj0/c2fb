@@ -495,6 +495,71 @@ Private Sub WriteCBodyGeneratedLocalRecordTypes( _
                 localRecordKeyword = "Union"
             WriteC2fbOutputLine( _
                 outputFile, "Private " & localRecordKeyword & " " & .fbName)
+            If .recordKind = C2FB_RECORD_UNION Then
+                Dim firstFieldIndex As Long = -1
+                For candidateFieldIndex As Long = 0 To _
+                    translation.body.recordFieldCount - 1
+                    If translation.body.recordFields(candidateFieldIndex).ownerName = _
+                       .sourceName Then
+                        firstFieldIndex = candidateFieldIndex
+                        Exit For
+                    End If
+                Next
+                If firstFieldIndex >= 0 Then
+                    With translation.body.recordFields(firstFieldIndex)
+                        Dim arrayElementCount As Long = 0
+                        If .isArray <> 0 AndAlso .isFlexibleArray = 0 AndAlso _
+                           .pointerCount = 0 AndAlso .bitWidth < 0 AndAlso _
+                           EvaluateSimpleArrayBound( _
+                               .arrayBound, arrayElementCount, _
+                               MAX_C2FB_UNION_ARRAY_INITIALIZER_ELEMENTS) <> 0 Then
+                            Dim arrayElementType As String = CBodyFieldType( _
+                                translation, catalog, firstFieldIndex, 0)
+                            Dim arrayElementRecord As String = _
+                                CBodyRecordName( _
+                                    translation, catalog, arrayElementType)
+                            If arrayElementCount > 0 AndAlso _
+                               (SimpleArithmeticKind( _
+                                    catalog, arrayElementType) <> 0 OrElse _
+                                arrayElementRecord <> "" OrElse _
+                                InStr(arrayElementType, " Ptr") <> 0 OrElse _
+                                IsCBodyCallbackTypeInContext( _
+                                    translation, arrayElementType) <> 0) Then
+                                WriteC2fbOutputLine(outputFile, "    Type")
+                                For elementIndex As Long = 0 To _
+                                    arrayElementCount - 1
+                                    Dim elementName As String = _
+                                        "c2fb_array_initializer_element_" & _
+                                        Trim(Str(elementIndex))
+                                    Dim nameConflict As Long = -1
+                                    While nameConflict <> 0
+                                        nameConflict = 0
+                                        For existingFieldIndex As Long = 0 To _
+                                            translation.body.recordFieldCount - 1
+                                            With translation.body.recordFields( _
+                                                existingFieldIndex)
+                                                If .ownerName <> translation.body.recordBindings( _
+                                                    bindingIndex).sourceName Then _
+                                                    Continue For
+                                                If LCase(.name) = LCase(elementName) OrElse _
+                                                   LCase(.freeBasicName) = LCase(elementName) Then
+                                                    nameConflict = -1
+                                                    Exit For
+                                                End If
+                                            End With
+                                        Next
+                                        If nameConflict <> 0 Then elementName &= "_"
+                                    Wend
+                                    WriteC2fbOutputLine( _
+                                        outputFile, "        " & elementName & _
+                                        " As " & arrayElementType)
+                                Next
+                                WriteC2fbOutputLine(outputFile, "    End Type")
+                            End If
+                        End If
+                    End With
+                End If
+            End If
             For fieldIndex As Long = 0 To translation.body.recordFieldCount - 1
                 With translation.body.recordFields(fieldIndex)
                     If .ownerName <> translation.body.recordBindings( _
@@ -507,13 +572,30 @@ Private Sub WriteCBodyGeneratedLocalRecordTypes( _
                         ReportError("generated local record is missing field " & .name)
                     Dim fieldDeclaration As String = "    " & _
                         catalog.bodyFields(fbFieldIndex).name
+                    If .isFlexibleArray <> 0 Then
+                        WriteC2fbOutputLine( _
+                            outputFile, _
+                            "    ' C flexible array member size is expanded by --array-size: " & _
+                            .name & "=" & .arrayBound)
+                    End If
                     If catalog.bodyFields(fbFieldIndex).isArray <> 0 Then
-                        Dim arrayCount As Long
-                        If EvaluateSimpleArrayBound( _
-                            .arrayBound, arrayCount) = 0 OrElse arrayCount < 1 Then _
-                            ReportError("generated local record has an invalid array bound")
-                        fieldDeclaration &= "(0 To " & _
-                            Trim(Str(arrayCount - 1)) & ")"
+                        Dim freeBasicArrayCountExpression As String = _
+                            catalog.bodyFields( _
+                                fbFieldIndex).freeBasicArrayCountExpression
+                        If freeBasicArrayCountExpression <> "" Then
+                            ' Let FBC size an imported header type in its target ABI.
+                            fieldDeclaration &= "(0 To (" & _
+                                freeBasicArrayCountExpression & ") - 1)"
+                        Else
+                            Dim arrayCount As Long
+                            If EvaluateCBodyFixedArrayBound( _
+                                translation, .arrayBound, arrayCount) = 0 OrElse _
+                               arrayCount < 1 Then _
+                                ReportError( _
+                                    "generated local record has an invalid array bound")
+                            fieldDeclaration &= "(0 To " & _
+                                Trim(Str(arrayCount - 1)) & ")"
+                        End If
                     End If
                     fieldDeclaration &= " As " & _
                         catalog.bodyFields(fbFieldIndex).typeName
@@ -527,43 +609,193 @@ Private Sub WriteCBodyGeneratedLocalRecordTypes( _
     Next
 End Sub
 
+Private Function NormalizeC2fbBodyIncludedHeaderPath( _
+    ByVal sourcePath As String _
+) As String
+    If sourcePath = "" OrElse Len(sourcePath) > 4096 Then Return ""
+    Dim normalizedInput As String
+    For position As Long = 1 To Len(sourcePath)
+        If Asc(sourcePath, position) = 92 Then
+            normalizedInput &= "/"
+        Else
+            normalizedInput &= Mid(sourcePath, position, 1)
+        End If
+    Next
+    sourcePath = normalizedInput
+    If Left(sourcePath, 1) = "/" OrElse InStr(sourcePath, ":") <> 0 Then _
+        Return ""
+
+    Dim components(0 To 255) As String
+    Dim componentCount As Long = 0
+    Dim componentStart As Long = 1
+    For position As Long = 1 To Len(sourcePath) + 1
+        If position <= Len(sourcePath) AndAlso _
+           Mid(sourcePath, position, 1) <> "/" Then Continue For
+        Dim component As String = Mid( _
+            sourcePath, componentStart, position - componentStart)
+        componentStart = position + 1
+        If component = "" OrElse component = "." Then Continue For
+        If component = ".." Then
+            If componentCount = 0 Then Return ""
+            componentCount -= 1
+            Continue For
+        End If
+        If componentCount > UBound(components) Then Return ""
+        components(componentCount) = component
+        componentCount += 1
+    Next
+
+    Dim normalizedPath As String
+    For componentIndex As Long = 0 To componentCount - 1
+        If normalizedPath <> "" Then normalizedPath &= "/"
+        normalizedPath &= components(componentIndex)
+    Next
+    Return normalizedPath
+End Function
+
+Private Function FbBodyIncludedHeaderName( _
+    ByVal sourceLine As String _
+) As String
+    Dim lineText As String = LTrim(sourceLine)
+    If Left(lineText, 1) <> "#" Then Return ""
+
+    Dim position As Long = 2
+    While position <= Len(lineText) AndAlso _
+          IsSpaceByte(Asc(lineText, position)) <> 0
+        position += 1
+    Wend
+    Dim directive As String
+    While position <= Len(lineText) AndAlso _
+          IsIdentifierPart(Asc(lineText, position)) <> 0
+        directive &= Mid(lineText, position, 1)
+        position += 1
+    Wend
+    If LCase(directive) <> "include" Then Return ""
+
+    While position <= Len(lineText) AndAlso _
+          IsSpaceByte(Asc(lineText, position)) <> 0
+        position += 1
+    Wend
+    Dim includeWord As String
+    Dim wordStart As Long = position
+    While position <= Len(lineText) AndAlso _
+          IsIdentifierPart(Asc(lineText, position)) <> 0
+        includeWord &= Mid(lineText, position, 1)
+        position += 1
+    Wend
+    If LCase(includeWord) = "once" Then
+        While position <= Len(lineText) AndAlso _
+              IsSpaceByte(Asc(lineText, position)) <> 0
+            position += 1
+        Wend
+    Else
+        position = wordStart
+    End If
+    If position > Len(lineText) OrElse _
+       Mid(lineText, position, 1) <> Chr(34) Then Return ""
+
+    Dim closingQuote As Long = InStr(position + 1, lineText, Chr(34))
+    If closingQuote <= position + 1 Then Return ""
+    Dim includedPath As String = Mid( _
+        lineText, position + 1, closingQuote - position - 1)
+    If LCase(Right(includedPath, 3)) <> ".bi" Then Return ""
+    Return includedPath
+End Function
+
+Private Function ResolveC2fbBodyIncludedHeaderPath( _
+    ByVal sourceDirectory As String, ByVal includingPath As String, _
+    ByVal includedPath As String _
+) As String
+    Dim normalizedInclude As String = _
+        NormalizeC2fbBodyIncludedHeaderPath(includedPath)
+    If normalizedInclude = "" Then Return ""
+
+    Dim separatorPosition As Long = InStrRev(includingPath, "/")
+    If separatorPosition > 0 Then
+        Dim relativeToIncludingFile As String = _
+            NormalizeC2fbBodyIncludedHeaderPath( _
+                Left(includingPath, separatorPosition) & includedPath)
+        If relativeToIncludingFile <> "" AndAlso _
+           FileLengthIfPresent( _
+               sourceDirectory & "/" & relativeToIncludingFile) >= 0 Then _
+            Return relativeToIncludingFile
+    End If
+
+    If FileLengthIfPresent( _
+        sourceDirectory & "/" & normalizedInclude) >= 0 Then _
+        Return normalizedInclude
+    Return ""
+End Function
+
 Private Sub IndexC2fbCandidateIncludedDeclarations( _
     ByRef preamble As C2fbGeneratedFilePreambleModel, _
     ByVal sourceDirectory As String, _
     ByRef declarationNames As C2fbNameSetModel _
 )
     ResetC2fbNameSet(declarationNames)
+    If sourceDirectory = "" Then Exit Sub
+
+    ' Follow local interface includes so declarations already visible through
+    ' an included .bi do not get emitted a second time in the candidate file.
+    Dim includedHeaders As C2fbSourceFileSetModel
     For entryIndex As Long = 0 To preamble.entryCount - 1
         With preamble.entries(entryIndex)
             If .kind <> C2FB_FILE_PREAMBLE_INCLUDE_ONCE Then Continue For
-            Dim fileName As String = .value
-            If LCase(Right(fileName, 3)) <> ".bi" Then Continue For
-            Dim headerPath As String = sourceDirectory & "/" & fileName
-            If FileLengthIfPresent(headerPath) < 0 Then _
-                headerPath = sourceDirectory & "/" & FileNameOnly(fileName)
-            If FileLengthIfPresent(headerPath) < 0 Then Continue For
-
-            Dim lineReader As C2fbTextFileLineReaderModel
-            If OpenC2fbTextFileLineReader(lineReader, headerPath) = 0 Then _
-                ReportError("cannot read included body declaration file: " & headerPath)
-            Dim sourceLine As String
-            While ReadC2fbTextFileLine(lineReader, sourceLine) <> 0
-                Dim declarationName As String = FbDeclarationName(sourceLine)
-                If declarationName <> "" AndAlso _
-                   C2fbNameSetContains(declarationNames, declarationName) = 0 Then
-                    If AddC2fbNameSet(declarationNames, declarationName) = 0 Then _
-                        ReportError("included body declaration index exceeds its configured limit")
-                End If
-                Dim declarationAlias As String = FbDeclarationAliasName(sourceLine)
-                If declarationAlias <> "" AndAlso _
-                   C2fbNameSetContains(declarationNames, declarationAlias) = 0 Then
-                    If AddC2fbNameSet(declarationNames, declarationAlias) = 0 Then _
-                        ReportError("included body declaration index exceeds its configured limit")
-                End If
-            Wend
-            CloseC2fbTextFileLineReader(lineReader)
+            If LCase(Right(.value, 3)) <> ".bi" Then Continue For
+            Dim headerPath As String = _
+                NormalizeC2fbBodyIncludedHeaderPath(.value)
+            If headerPath = "" OrElse FileLengthIfPresent( _
+                sourceDirectory & "/" & headerPath) < 0 Then
+                headerPath = NormalizeC2fbBodyIncludedHeaderPath( _
+                    FileNameOnly(.value))
+            End If
+            If headerPath = "" OrElse FileLengthIfPresent( _
+                sourceDirectory & "/" & headerPath) < 0 Then Continue For
+            If AppendC2fbSourceFileName( _
+                includedHeaders, headerPath, -1) = 0 Then _
+                ReportError("included body declaration closure exceeds its configured limit")
         End With
     Next
+
+    Dim includedHeaderIndex As Long = 0
+    While includedHeaderIndex < includedHeaders.itemCount
+        Dim relativeHeaderPath As String = _
+            includedHeaders.names(includedHeaderIndex)
+        includedHeaderIndex += 1
+        Dim headerPath As String = _
+            sourceDirectory & "/" & relativeHeaderPath
+        Dim lineReader As C2fbTextFileLineReaderModel
+        If OpenC2fbTextFileLineReader(lineReader, headerPath) = 0 Then _
+            ReportError("cannot read included body declaration file: " & headerPath)
+        Dim sourceLine As String
+        While ReadC2fbTextFileLine(lineReader, sourceLine) <> 0
+            Dim declarationName As String = FbDeclarationName(sourceLine)
+            If declarationName <> "" AndAlso _
+               C2fbNameSetContains(declarationNames, declarationName) = 0 Then
+                If AddC2fbNameSet(declarationNames, declarationName) = 0 Then _
+                    ReportError("included body declaration index exceeds its configured limit")
+            End If
+            Dim declarationAlias As String = FbDeclarationAliasName(sourceLine)
+            If declarationAlias <> "" AndAlso _
+               C2fbNameSetContains(declarationNames, declarationAlias) = 0 Then
+                If AddC2fbNameSet(declarationNames, declarationAlias) = 0 Then _
+                    ReportError("included body declaration index exceeds its configured limit")
+            End If
+
+            Dim includedPath As String = _
+                FbBodyIncludedHeaderName(sourceLine)
+            If includedPath <> "" Then
+                Dim resolvedPath As String = _
+                    ResolveC2fbBodyIncludedHeaderPath( _
+                        sourceDirectory, relativeHeaderPath, includedPath)
+                If resolvedPath <> "" AndAlso _
+                   AppendC2fbSourceFileName( _
+                       includedHeaders, resolvedPath, -1) = 0 Then _
+                    ReportError("included body declaration closure exceeds its configured limit")
+            End If
+        Wend
+        CloseC2fbTextFileLineReader(lineReader)
+    Wend
 End Sub
 
 Private Sub WriteCandidateDeclarations( _
@@ -1478,7 +1710,9 @@ Private Sub WriteCBodyDeclarations( _
             procedureBinding.linkName = .body.linkName
             procedureBinding.returnType = .body.returnType
             procedureBinding.parameterList = parameters
-            procedureBinding.callingConvention = "CDecl"
+            procedureBinding.callingConvention = .body.callingConvention
+            If procedureBinding.callingConvention = "" Then _
+                procedureBinding.callingConvention = "CDecl"
             procedureBinding.isSub = CInt(.body.returnType = "void") * -1
             procedureBinding.isPrivate = CInt(.body.isStatic <> 0) * -1
             EmitProcedureBinding(outputFile, procedureBinding)
@@ -1582,7 +1816,9 @@ Private Sub WriteCBodyDeclarations( _
             procedureBinding.linkName = .body.linkName
             procedureBinding.returnType = .body.returnType
             procedureBinding.parameterList = parameters
-            procedureBinding.callingConvention = "CDecl"
+            procedureBinding.callingConvention = .body.callingConvention
+            If procedureBinding.callingConvention = "" Then _
+                procedureBinding.callingConvention = "CDecl"
             procedureBinding.isSub = CInt(.body.returnType = "void") * -1
             procedureBinding.isPrivate = CInt(.body.isStatic <> 0) * -1
             EmitProcedureBinding(outputFile, procedureBinding)
@@ -1635,9 +1871,15 @@ Private Sub WriteCBodyDeclarations( _
                     If externalObjectIsUsed(dependencyIndex) <> 0 Then Continue For
                     With translation.body.externalObjects(dependencyIndex)
                         If .isAmbiguous <> 0 OrElse .isReused <> 0 Then Continue For
-                        If CBodyUsesIdentifier( _
-                            translation.body.externalObjects(objectIndex).initializerText, _
-                            .freeBasicName) = 0 Then Continue For
+                        Dim initializerUsesDependency As Long = _
+                            CBodyUsesIdentifier( _
+                                translation.body.externalObjects( _
+                                    objectIndex).initializerText, .freeBasicName)
+                        If initializerUsesDependency = 0 AndAlso .sourceName <> "" Then _
+                            initializerUsesDependency = CBodyUsesIdentifier( _
+                                translation.body.externalObjects( _
+                                    objectIndex).initializerText, .sourceName)
+                        If initializerUsesDependency = 0 Then Continue For
                         externalObjectIsUsed(dependencyIndex) = -1
                         dependencyAdded = -1
                     End With
@@ -1678,9 +1920,15 @@ Private Sub WriteCBodyDeclarations( _
                         With translation.body.externalObjects(dependencyIndex)
                             If .isAmbiguous <> 0 OrElse .isReused <> 0 OrElse _
                                .freeBasicName = "" Then Continue For
-                            If CBodyUsesIdentifier( _
-                                translation.body.externalObjects(objectIndex).initializerText, _
-                                .freeBasicName) <> 0 Then
+                            Dim initializerUsesDependency As Long = _
+                                CBodyUsesIdentifier( _
+                                    translation.body.externalObjects( _
+                                        objectIndex).initializerText, .freeBasicName)
+                            If initializerUsesDependency = 0 AndAlso .sourceName <> "" Then _
+                                initializerUsesDependency = CBodyUsesIdentifier( _
+                                    translation.body.externalObjects( _
+                                        objectIndex).initializerText, .sourceName)
+                            If initializerUsesDependency <> 0 Then
                                 dependenciesReady = 0
                                 Exit For
                             End If
@@ -1844,6 +2092,63 @@ Private Sub WriteC2fbBodyCandidateSource( _
     WriteC2fbOutputText(outputFile, Mid(candidate.source, signatureEnd + 1))
 End Sub
 
+Private Sub WriteC2fbHalfFloatConversionHelpers( _
+    ByRef outputFile As C2fbGeneratedFileOutputModel _
+)
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "Private Function c2fb_float16_to_single(ByVal bits As c2fb_float16) As Single")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "    Dim signBits As ULong = CULng(bits And &H8000) Shl 16")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "    Dim exponent As Long = (bits Shr 10) And &H1F")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "    Dim fraction As ULong = CULng(bits And &H03FF)")
+    WriteC2fbGeneratedFileLine(outputFile, "    Dim floatBits As ULong")
+    WriteC2fbGeneratedFileLine(outputFile, "    If exponent = 0 Then")
+    WriteC2fbGeneratedFileLine(outputFile, "        If fraction = 0 Then")
+    WriteC2fbGeneratedFileLine(outputFile, "            floatBits = signBits")
+    WriteC2fbGeneratedFileLine(outputFile, "        Else")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "            Dim significand As ULong = fraction")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "            Dim unbiasedExponent As Long = -14")
+    WriteC2fbGeneratedFileLine(outputFile, "            While significand < 1024")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "                significand = significand Shl 1")
+    WriteC2fbGeneratedFileLine(outputFile, "                unbiasedExponent -= 1")
+    WriteC2fbGeneratedFileLine(outputFile, "            Wend")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "            floatBits = signBits Or " & _
+        "(CULng(unbiasedExponent + 127) Shl 23) Or " & _
+        "((significand And &H03FF) Shl 13)")
+    WriteC2fbGeneratedFileLine(outputFile, "        End If")
+    WriteC2fbGeneratedFileLine(outputFile, "    ElseIf exponent = 31 Then")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "        floatBits = signBits Or (CULng(&HFF) Shl 23) Or " & _
+        "(fraction Shl 13)")
+    WriteC2fbGeneratedFileLine(outputFile, "    Else")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "        floatBits = signBits Or (CULng(exponent + 112) Shl 23) Or " & _
+        "(fraction Shl 13)")
+    WriteC2fbGeneratedFileLine(outputFile, "    End If")
+    WriteC2fbGeneratedFileLine(outputFile, "    Dim result As Single")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "    memcpy(@result, @floatBits, SizeOf(result))")
+    WriteC2fbGeneratedFileLine(outputFile, "    Return result")
+    WriteC2fbGeneratedFileLine(outputFile, "End Function")
+    WriteC2fbGeneratedFileLine(outputFile, "")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "Private Function c2fb_bfloat16_to_single(ByVal bits As c2fb_bfloat16) As Single")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "    Dim floatBits As ULong = CULng(bits) Shl 16")
+    WriteC2fbGeneratedFileLine(outputFile, "    Dim result As Single")
+    WriteC2fbGeneratedFileLine(outputFile, _
+        "    memcpy(@result, @floatBits, SizeOf(result))")
+    WriteC2fbGeneratedFileLine(outputFile, "    Return result")
+    WriteC2fbGeneratedFileLine(outputFile, "End Function")
+    WriteC2fbGeneratedFileLine(outputFile, "")
+End Sub
+
 ' Rejected expressions may include multiline C text; generated diagnostic comments stay on one line.
 Private Function C2fbBodyDiagnosticCommentText( _
     ByVal diagnosticText As String _
@@ -1930,9 +2235,8 @@ Private Function TranslateCBodyModuleStaticInitializer( _
     If isArray <> 0 Then
         If Left(initializerText, 1) <> "{" Then Return -1
         Dim closingBrace As Long = 1
-        Dim groupStatus As Long = ScanSimpleExpressionGroup( _
-            initializerText, closingBrace, Asc("{"), Asc("}"))
-        If groupStatus = 0 OrElse _
+        If ScanSimpleExpressionGroup( _
+            initializerText, closingBrace, Asc("{"), Asc("}")) = 0 OrElse _
            Trim(Mid(initializerText, closingBrace)) <> "" Then Return -1
         Dim initializerBody As String = Trim(Mid( _
             initializerText, 2, closingBrace - 3))
@@ -1943,10 +2247,10 @@ Private Function TranslateCBodyModuleStaticInitializer( _
 
         Dim values() As String
         Dim valueCount As Long
-        Dim splitStatus As Long = SplitSimpleCList( _
+        If SplitSimpleCList( _
             initializerBody, values(), valueCount, 0, _
-            MAX_GENERIC_STATIC_INITIALIZER_VALUES)
-        If splitStatus = 0 OrElse valueCount <= 0 Then Return -1
+            MAX_GENERIC_STATIC_INITIALIZER_VALUES) = 0 OrElse _
+           valueCount <= 0 Then Return -1
 
         Dim context As SimpleBodyContext
         Dim callableNames(0 To 0) As String
@@ -1959,12 +2263,11 @@ Private Function TranslateCBodyModuleStaticInitializer( _
             Dim translatedValue As String = sourceValue
             If Left(sourceValue, 1) = "{" AndAlso _
                CBodyRecordName(translation, catalog, freeBasicType) <> "" Then
-                Dim recordInitializerStatus As Long = _
-                    TranslateSimpleRecordInitializer( _
+                If TranslateSimpleRecordInitializer( _
                     translation, catalog, sourceValue, freeBasicType, _
                     translatedValue, context, callableNames(), 0, _
-                    parameterNames(), parameterAliases(), parameterTypes(), 0)
-                If recordInitializerStatus = 0 Then Return -1
+                    parameterNames(), parameterAliases(), parameterTypes(), 0) = 0 Then _
+                    Return -1
             Else
                 Dim hasBooleanOperator As Long
                 Dim hasFunctionCall As Long
@@ -2018,6 +2321,161 @@ Private Function TranslateCBodyModuleStaticInitializer( _
     Return -1
 End Function
 
+Private Function C2fbBodyTextUsesCLongDouble( _
+    ByVal sourceText As String _
+) As Long
+    Dim foldedText As String = LCase(sourceText)
+    If InStr(foldedText, "clongdouble") <> 0 OrElse _
+       InStr(foldedText, "fb_longdouble") <> 0 OrElse _
+       InStr(foldedText, "long double") <> 0 Then Return -1
+    Return 0
+End Function
+
+Private Function C2fbBodyOutputUsesCLongDouble( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef catalog As C2fbProjectCatalog, _
+    candidates() As C2fbBodyCandidateModel, ByVal candidateCount As Long, _
+    generatedRecordIsUsed() As Long, _
+    ByVal keepUnresolvedDependencies As Long _
+) As Long
+    For candidateIndex As Long = 0 To candidateCount - 1
+        If C2fbBodyCandidateWillBeEmitted( _
+            candidates(candidateIndex)) = 0 Then Continue For
+        With candidates(candidateIndex)
+            If C2fbBodyTextUsesCLongDouble(.source) <> 0 OrElse _
+               C2fbBodyTextUsesCLongDouble( _
+                   .procedureBinding.returnType & "|" & _
+                   .procedureBinding.parameterList) <> 0 Then Return -1
+        End With
+    Next
+    If C2fbBodyTextUsesCLongDouble( _
+        translation.body.generatedStaticDeclarations) <> 0 Then Return -1
+
+    For symbolIndex As Long = 0 To translation.symbolTable.symbolCount - 1
+        With translation.symbolTable.symbols(symbolIndex)
+            If .body.isDeclared = 0 OrElse .body.isAmbiguous <> 0 OrElse _
+               .ambiguous <> 0 Then Continue For
+            Dim freeBasicName As String = _
+                CBodySymbolFreeBasicName(translation, catalog, symbolIndex)
+            Dim callName As String = _
+                CBodyCallName(translation, catalog, .sourceName)
+            For candidateIndex As Long = 0 To candidateCount - 1
+                If C2fbBodyCandidateWillBeEmitted( _
+                    candidates(candidateIndex)) = 0 Then Continue For
+                If CBodyUsesProcedure( _
+                    candidates(candidateIndex).source, .sourceName) <> 0 OrElse _
+                   CBodyUsesProcedure( _
+                    candidates(candidateIndex).source, freeBasicName) <> 0 OrElse _
+                   (callName <> "" AndAlso CBodyUsesProcedure( _
+                    candidates(candidateIndex).source, callName) <> 0) Then
+                    If C2fbBodyTextUsesCLongDouble( _
+                           .body.returnType & "|" & .body.parameterTypes) <> 0 Then _
+                        Return -1
+                    Exit For
+                End If
+            Next
+        End With
+    Next
+
+    For signatureIndex As Long = 0 To catalog.bodyCallSignatureCount - 1
+        With catalog.bodyCallSignatures(signatureIndex)
+            If .parameterCount < 0 Then Continue For
+            For candidateIndex As Long = 0 To candidateCount - 1
+                If C2fbBodyCandidateWillBeEmitted( _
+                    candidates(candidateIndex)) = 0 Then Continue For
+                If CBodyUsesProcedure( _
+                    candidates(candidateIndex).source, .name) <> 0 OrElse _
+                   CBodyUsesProcedure( _
+                    candidates(candidateIndex).source, .fbName) <> 0 Then
+                    If C2fbBodyTextUsesCLongDouble( _
+                           .returnType & "|" & .parameterTypes) <> 0 Then _
+                        Return -1
+                    Exit For
+                End If
+            Next
+        End With
+    Next
+
+    For objectIndex As Long = 0 To translation.body.externalObjectCount - 1
+        With translation.body.externalObjects(objectIndex)
+            If .isAmbiguous <> 0 OrElse .isReused <> 0 Then Continue For
+            Dim objectIsUsed As Long = CInt( _
+                translation.body.includeGlobalDefinitions <> 0 AndAlso _
+                .isDefinition <> 0 AndAlso .isStatic = 0) * -1
+            For candidateIndex As Long = 0 To candidateCount - 1
+                If C2fbBodyCandidateWillBeEmitted( _
+                    candidates(candidateIndex)) = 0 Then Continue For
+                If CBodyUsesIdentifier( _
+                    candidates(candidateIndex).source, .freeBasicName) <> 0 OrElse _
+                   (.sourceName <> "" AndAlso CBodyUsesIdentifier( _
+                    candidates(candidateIndex).source, .sourceName) <> 0) Then
+                    objectIsUsed = -1
+                    Exit For
+                End If
+            Next
+            If objectIsUsed <> 0 AndAlso ( _
+               C2fbBodyTextUsesCLongDouble(.freeBasicType) <> 0 OrElse _
+               C2fbBodyTextUsesCLongDouble(.initializerText) <> 0) Then _
+                Return -1
+        End With
+    Next
+
+    For bindingIndex As Long = 0 To translation.body.recordBindingCount - 1
+        If bindingIndex > UBound(generatedRecordIsUsed) OrElse _
+           generatedRecordIsUsed(bindingIndex) = 0 OrElse _
+           translation.body.recordBindings(bindingIndex).isGenerated = 0 Then _
+            Continue For
+        With translation.body.recordBindings(bindingIndex)
+            For fieldIndex As Long = 0 To catalog.bodyFieldCount - 1
+                If catalog.bodyFields(fieldIndex).ownerName = .fbName AndAlso _
+                   C2fbBodyTextUsesCLongDouble( _
+                       catalog.bodyFields(fieldIndex).typeName) <> 0 Then _
+                    Return -1
+            Next
+        End With
+    Next
+
+    For callbackIndex As Long = 0 To translation.body.callbackCount - 1
+        With translation.body.callbacks(callbackIndex)
+            Dim callbackIsUsed As Long = 0
+            For candidateIndex As Long = 0 To candidateCount - 1
+                If C2fbBodyCandidateWillBeEmitted( _
+                    candidates(candidateIndex)) <> 0 AndAlso _
+                   InStr(candidates(candidateIndex).source, .fbType) <> 0 Then
+                    callbackIsUsed = -1
+                    Exit For
+                End If
+            Next
+            If callbackIsUsed = 0 Then Continue For
+            If C2fbBodyTextUsesCLongDouble( _
+                .declaration & "|" & .returnType & "|" & _
+                .parameterTypes) <> 0 Then Return -1
+        End With
+    Next
+
+    If keepUnresolvedDependencies <> 0 Then
+        For candidateIndex As Long = 0 To candidateCount - 1
+            With candidates(candidateIndex)
+                If .source <> "" OrElse .duplicate <> 0 OrElse _
+                   .procedureBinding.freeBasicName = "" Then Continue For
+                If C2fbBodyTextUsesCLongDouble( _
+                    .procedureBinding.returnType & "|" & _
+                    .procedureBinding.parameterList) = 0 Then Continue For
+                For callerIndex As Long = 0 To candidateCount - 1
+                    If C2fbBodyCandidateWillBeEmitted( _
+                        candidates(callerIndex)) = 0 Then Continue For
+                    If CBodyUsesProcedure( _
+                        candidates(callerIndex).source, .name) <> 0 OrElse _
+                       CBodyUsesProcedure( _
+                        candidates(callerIndex).source, _
+                        .procedureBinding.freeBasicName) <> 0 Then Return -1
+                Next
+            End With
+        Next
+    End If
+    Return 0
+End Function
+
 
 Private Sub WriteC2fbBodyCandidateFile( _
     ByRef translation As C2fbTranslationContext, _
@@ -2069,6 +2527,10 @@ Private Sub WriteC2fbBodyCandidateFile( _
         If AddC2fbGeneratedFileCommentLine( _
             fileComment, "        - C assert() checks were suppressed for translation; restore required invariants before integration.") = 0 Then _
             ReportError("body candidate file comment exceeds its limit")
+    Dim generatedRecordIsUsed(Any) As Long
+    IndexCBodyGeneratedLocalRecordUsage( _
+        translation, catalog, candidates(), candidateCount, _
+        generatedRecordIsUsed())
     Dim filePreamble As C2fbGeneratedFilePreambleModel
     If AddC2fbGeneratedFilePreambleBlank(filePreamble) = 0 Then _
         ReportError("body candidate preamble exceeds its configured limit")
@@ -2108,10 +2570,16 @@ Private Sub WriteC2fbBodyCandidateFile( _
         If AddC2fbGeneratedFileIncludeOnce( _
             filePreamble, "crt/stddef.bi") = 0 OrElse _
            AddC2fbGeneratedFileIncludeOnce( _
-            filePreamble, "crt/long.bi") = 0 OrElse _
-           AddC2fbGeneratedFileIncludeOnce( _
-            filePreamble, "crt/longdouble.bi") = 0 OrElse _
-           AddC2fbGeneratedFileIncludeOnce( _
+            filePreamble, "crt/long.bi") = 0 Then _
+            ReportError("body candidate preamble exceeds its configured limit")
+        If C2fbBodyOutputUsesCLongDouble( _
+            translation, catalog, candidates(), candidateCount, _
+            generatedRecordIsUsed(), outputModel.keepUnresolvedDependencies) <> 0 Then
+            If AddC2fbGeneratedFileIncludeOnce( _
+                filePreamble, "crt/longdouble.bi") = 0 Then _
+                ReportError("body candidate preamble exceeds its configured limit")
+        End If
+        If AddC2fbGeneratedFileIncludeOnce( _
             filePreamble, "crt/stdarg.bi") = 0 Then _
             ReportError("body candidate preamble exceeds its configured limit")
     End If
@@ -2120,26 +2588,40 @@ Private Sub WriteC2fbBodyCandidateFile( _
             filePreamble, "fbc-int/system.bi") = 0 Then _
             ReportError("body candidate preamble exceeds its configured limit")
     End If
-    Dim usesBuiltinInfinity As Long = 0
+    Dim usesBuiltinMath As Long = 0
     For candidateIndex As Long = 0 To candidateCount - 1
         If C2fbBodyCandidateWillBeEmitted(candidates(candidateIndex)) = 0 Then _
             Continue For
         If InStr(candidates(candidateIndex).source, "INFINITY") <> 0 OrElse _
-           InStr(candidates(candidateIndex).source, "HUGE_VALF") <> 0 Then
-            usesBuiltinInfinity = -1
+           InStr(candidates(candidateIndex).source, "HUGE_VALF") <> 0 OrElse _
+           InStr(candidates(candidateIndex).source, "NAN_") <> 0 Then
+            usesBuiltinMath = -1
             Exit For
         End If
     Next
     If (outputModel.fbSourceDirectory = "" AndAlso _
         C2fbBodyUsesRuntimeMath( _
             translation, catalog, candidates(), candidateCount) <> 0) OrElse _
-       usesBuiltinInfinity <> 0 Then
+       usesBuiltinMath <> 0 Then
         If AddC2fbGeneratedFileIncludeOnce( _
             filePreamble, "crt/math.bi") = 0 Then _
             ReportError("body candidate preamble exceeds its configured limit")
     End If
+    Dim needsHalfFloatConversionHelpers As Long = 0
+    For candidateIndex As Long = 0 To candidateCount - 1
+        If C2fbBodyCandidateWillBeEmitted(candidates(candidateIndex)) = 0 Then _
+            Continue For
+        If InStr(candidates(candidateIndex).source, _
+                 "c2fb_float16_to_single") <> 0 OrElse _
+           InStr(candidates(candidateIndex).source, _
+                 "c2fb_bfloat16_to_single") <> 0 Then
+            needsHalfFloatConversionHelpers = -1
+            Exit For
+        End If
+    Next
     If CBodyUsesCrtMemory( _
-        translation, candidates(), candidateCount) <> 0 Then
+        translation, candidates(), candidateCount) <> 0 OrElse _
+       needsHalfFloatConversionHelpers <> 0 Then
         If AddC2fbGeneratedFileIncludeOnce( _
             filePreamble, "crt/mem.bi") = 0 Then _
             ReportError("body candidate preamble exceeds its configured limit")
@@ -2158,6 +2640,9 @@ Private Sub WriteC2fbBodyCandidateFile( _
         filePreamble, outputModel.fbSourceDirectory, includedDeclarationNames)
     WriteC2fbGeneratedFilePreamble(fileOutput, fileComment, filePreamble)
     WriteCBodyAbiTypeAliases(translation, fileOutput)
+    WriteCBodyCallbackDeclarations( _
+        translation, catalog, fileOutput, candidates(), candidateCount, _
+        generatedRecordIsUsed())
     If Len(outputModel.fbSourceDirectory) <> 0 Then
         ' These generated API declaration files belong to the SQLite port tree.
         If translation.target.profile = C2FB_TARGET_SQLITE Then _
@@ -2169,13 +2654,6 @@ Private Sub WriteC2fbBodyCandidateFile( _
             candidates(), candidateCount)
         WriteC2fbGeneratedFileLine(fileOutput, "")
     End If
-    Dim generatedRecordIsUsed(Any) As Long
-    IndexCBodyGeneratedLocalRecordUsage( _
-        translation, catalog, candidates(), candidateCount, _
-        generatedRecordIsUsed())
-    WriteCBodyCallbackDeclarations( _
-        translation, catalog, fileOutput, candidates(), candidateCount, _
-        generatedRecordIsUsed())
     WriteCBodyGeneratedLocalRecordTypes( _
         translation, catalog, fileOutput, generatedRecordIsUsed())
     WriteCBodyCallbackDeclarations( _
@@ -2185,6 +2663,8 @@ Private Sub WriteC2fbBodyCandidateFile( _
         translation, catalog, fileOutput, candidates(), candidateCount, _
         includedDeclarationNames, _
         outputModel.keepUnresolvedDependencies)
+    If needsHalfFloatConversionHelpers <> 0 Then _
+        WriteC2fbHalfFloatConversionHelpers(fileOutput)
 
     Dim conversionSummary As C2fbConversionSummaryModel
     Dim unsupportedCandidateCount As Long = 0

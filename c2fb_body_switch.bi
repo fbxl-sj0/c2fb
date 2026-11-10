@@ -57,6 +57,73 @@ Private Function IsSimpleSwitchLabel( _
     Return 0
 End Function
 
+' A C identifier label may prefix a case/default statement. Keep that label
+' with the following switch branch so goto enters the same body as in C.
+Private Function IsSimpleSwitchLabelPrefix( _
+    ByVal sourceText As String, _
+    ByVal position As Long _
+) As Long
+    Dim scanPosition As Long = position
+    SkipCSpaces(sourceText, scanPosition)
+
+    While scanPosition <= Len(sourceText)
+        If IsIdentifierStart(Asc(sourceText, scanPosition)) = 0 Then Return 0
+        Dim labelName As String = ""
+        While scanPosition <= Len(sourceText) AndAlso _
+              IsIdentifierPart(Asc(sourceText, scanPosition)) <> 0
+            labelName &= Mid(sourceText, scanPosition, 1)
+            scanPosition += 1
+        Wend
+        If labelName = "case" OrElse labelName = "default" Then Return 0
+        SkipCSpaces(sourceText, scanPosition)
+        If scanPosition > Len(sourceText) OrElse _
+           Asc(sourceText, scanPosition) <> Asc(":") Then Return 0
+        scanPosition += 1
+        SkipCSpaces(sourceText, scanPosition)
+        If IsSimpleSwitchLabel(sourceText, scanPosition) <> 0 Then Return -1
+    Wend
+    Return 0
+End Function
+
+' A standalone C label inside a switch is a goto target, not a dispatch case.
+Private Function IsSimpleStandaloneSwitchLabel( _
+    ByVal sourceText As String, _
+    ByVal position As Long _
+) As Long
+    Dim scanPosition As Long = position
+    SkipCSpaces(sourceText, scanPosition)
+    If scanPosition > Len(sourceText) OrElse _
+       IsIdentifierStart(Asc(sourceText, scanPosition)) = 0 Then Return 0
+
+    Dim labelName As String = ""
+    While scanPosition <= Len(sourceText) AndAlso _
+          IsIdentifierPart(Asc(sourceText, scanPosition)) <> 0
+        labelName &= Mid(sourceText, scanPosition, 1)
+        scanPosition += 1
+    Wend
+    If labelName = "case" OrElse labelName = "default" Then Return 0
+
+    SkipCSpaces(sourceText, scanPosition)
+    If scanPosition > Len(sourceText) OrElse _
+       Asc(sourceText, scanPosition) <> Asc(":") Then Return 0
+    Return -1
+End Function
+
+' Callback declarations are hoisted into procedure storage by the declaration
+' lowerer. Their annotation is only a marker for an uninitialized declaration,
+' so it is safe to retain alongside ordinary switch-preamble declarations.
+Private Function IsSimpleSwitchStorageAnnotation( _
+    ByVal statementText As String _
+) As Long
+    Select Case Trim(statementText)
+    Case "' C automatic storage declaration", _
+         "' C automatic callback storage declaration", _
+         "' C static callback storage"
+        Return -1
+    End Select
+    Return 0
+End Function
+
 Private Function ReadSimpleSwitchLabel( _
     ByRef sourceText As String, _
     ByRef position As Long, _
@@ -213,7 +280,9 @@ Private Function ParseSimpleSwitchStatement( _
         SkipCSpaces(sourceText, parsePosition)
         If parsePosition > Len(sourceText) Then Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
         If Asc(sourceText, parsePosition) = Asc("}") OrElse _
-           IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 Then Exit While
+           IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 OrElse _
+           IsSimpleSwitchLabelPrefix(sourceText, parsePosition) <> 0 OrElse _
+           IsSimpleStandaloneSwitchLabel(sourceText, parsePosition) <> 0 Then Exit While
         If Asc(sourceText, parsePosition) = Asc(";") Then
             parsePosition += 1
             Continue While
@@ -225,13 +294,19 @@ Private Function ParseSimpleSwitchStatement( _
                                  preambleText, indentText, returnType, context, _
                                  callableNames(), callableCount, parameterNames(), _
                                  parameterAliases(), parameterTypes(), symbolCount, _
-                                 locals(), localCount, preambleTerminates) = 0 Then _
+                                 locals(), localCount, preambleTerminates) = 0 Then
+            RecordSimpleBodyFailure( _
+                context, "unsupported-switch-preamble-declaration", _
+                "could not translate switch preamble: " & _
+                Left(Mid(sourceText, parsePosition), 160))
             Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
+        End If
         Dim preambleLine As String = Trim(preambleText)
         If preambleTerminates <> 0 OrElse context.branchJump <> 0 Then _
             Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
         If preambleLine <> "" Then
-            If preambleLine <> "' C automatic storage declaration" AndAlso _
+            If preambleLine <> "' C nested switch-case scope" AndAlso _
+               IsSimpleSwitchStorageAnnotation(preambleLine) = 0 AndAlso _
                (Left(LCase(preambleLine), 4) <> "dim " OrElse _
                 InStr(preambleLine, "=") <> 0 OrElse _
                 InStr(preambleLine, "(") <> 0) Then _
@@ -255,6 +330,113 @@ Private Function ParseSimpleSwitchStatement( _
             sawClosingBrace = -1
             Exit While
         End If
+
+        If Asc(sourceText, parsePosition) = Asc("{") AndAlso _
+           SimpleBlockContainsSwitchLabel(sourceText, parsePosition) <> 0 Then
+            Dim blockPreambleText As String = ""
+            Dim blockPreambleTerminates As Long = 0
+            If ParseSimpleCStatement( _
+                translation, catalog, sourceText, parsePosition, _
+                blockPreambleText, indentText, returnType, context, _
+                callableNames(), callableCount, parameterNames(), _
+                parameterAliases(), parameterTypes(), symbolCount, locals(), _
+                localCount, blockPreambleTerminates) = 0 OrElse _
+               blockPreambleTerminates <> 0 OrElse context.branchJump <> 0 Then
+                RecordSimpleBodyFailure( _
+                    context, "unsupported-switch-case-block", _
+                    "could not translate nested switch-case block: " & _
+                    Left(Mid(sourceText, parsePosition), 160))
+                Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
+            End If
+            Dim blockPreambleLine As String = Trim(blockPreambleText)
+            If blockPreambleLine <> "" Then
+                If blockPreambleLine <> "' C nested switch-case scope" AndAlso _
+                   IsSimpleSwitchStorageAnnotation(blockPreambleLine) = 0 AndAlso _
+                   (Left(LCase(blockPreambleLine), 4) <> "dim " OrElse _
+                    InStr(blockPreambleLine, "=") <> 0 OrElse _
+                    InStr(blockPreambleLine, "(") <> 0) Then _
+                    Return ReportSimpleSwitchFailure( _
+                        context, sourceText, parsePosition)
+                If switchPreamble <> "" Then switchPreamble &= Chr(10)
+                switchPreamble &= indentText & blockPreambleLine
+            End If
+
+            While parsePosition <= Len(sourceText)
+                SkipCSpaces(sourceText, parsePosition)
+                If parsePosition > Len(sourceText) OrElse _
+                   Asc(sourceText, parsePosition) = Asc("}") OrElse _
+                   IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 OrElse _
+                   IsSimpleSwitchLabelPrefix(sourceText, parsePosition) <> 0 Then _
+                    Exit While
+                If Asc(sourceText, parsePosition) = Asc(";") Then
+                    parsePosition += 1
+                    Continue While
+                End If
+                blockPreambleText = ""
+                blockPreambleTerminates = 0
+                If ParseSimpleCStatement( _
+                    translation, catalog, sourceText, parsePosition, _
+                    blockPreambleText, indentText, returnType, context, _
+                    callableNames(), callableCount, parameterNames(), _
+                    parameterAliases(), parameterTypes(), symbolCount, locals(), _
+                    localCount, blockPreambleTerminates) = 0 OrElse _
+                   blockPreambleTerminates <> 0 OrElse context.branchJump <> 0 Then
+                    RecordSimpleBodyFailure( _
+                        context, "unsupported-switch-case-block-preamble", _
+                        "could not translate nested switch-case declaration: " & _
+                        Left(Mid(sourceText, parsePosition), 160))
+                    Return ReportSimpleSwitchFailure( _
+                        context, sourceText, parsePosition)
+                End If
+                blockPreambleLine = Trim(blockPreambleText)
+                If blockPreambleLine <> "" Then
+                    If blockPreambleLine <> "' C nested switch-case scope" AndAlso _
+                       IsSimpleSwitchStorageAnnotation(blockPreambleLine) = 0 AndAlso _
+                       (Left(LCase(blockPreambleLine), 4) <> "dim " OrElse _
+                        InStr(blockPreambleLine, "=") <> 0 OrElse _
+                        InStr(blockPreambleLine, "(") <> 0) Then _
+                        Return ReportSimpleSwitchFailure( _
+                            context, sourceText, parsePosition)
+                    If switchPreamble <> "" Then switchPreamble &= Chr(10)
+                    switchPreamble &= indentText & blockPreambleLine
+                End If
+            Wend
+            Continue While
+        End If
+
+        Dim branchLabelPrefix As String = ""
+        While IsSimpleSwitchLabelPrefix(sourceText, parsePosition) <> 0
+            Dim labelText As String
+            Dim labelTerminates As Long = 0
+            If ParseSimpleCStatement( _
+                translation, catalog, sourceText, parsePosition, labelText, _
+                indentText & "        ", returnType, context, _
+                callableNames(), callableCount, parameterNames(), _
+                parameterAliases(), parameterTypes(), symbolCount, locals(), _
+                localCount, labelTerminates) = 0 OrElse labelTerminates <> 0 Then _
+                Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
+            If branchLabelPrefix <> "" Then _
+                branchLabelPrefix &= Chr(10)
+            branchLabelPrefix &= labelText
+            SkipCSpaces(sourceText, parsePosition)
+        Wend
+
+        Dim isGotoLabelBranch As Long = 0
+        While IsSimpleStandaloneSwitchLabel(sourceText, parsePosition) <> 0
+            Dim labelText As String
+            Dim labelTerminates As Long = 0
+            If ParseSimpleCStatement( _
+                translation, catalog, sourceText, parsePosition, labelText, _
+                indentText & "        ", returnType, context, _
+                callableNames(), callableCount, parameterNames(), _
+                parameterAliases(), parameterTypes(), symbolCount, locals(), _
+                localCount, labelTerminates) = 0 OrElse labelTerminates <> 0 Then _
+                Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
+            If branchLabelPrefix <> "" Then branchLabelPrefix &= Chr(10)
+            branchLabelPrefix &= labelText
+            isGotoLabelBranch = -1
+            SkipCSpaces(sourceText, parsePosition)
+        Wend
 
         Dim caseValues As String = ""
         Dim castCaseValues As String = ""
@@ -284,15 +466,17 @@ Private Function ParseSimpleSwitchStatement( _
             End If
             SkipCSpaces(sourceText, parsePosition)
         Wend
-        If isDefaultGroup = 0 AndAlso Len(caseValues) = 0 Then Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
+        If isDefaultGroup = 0 AndAlso Len(caseValues) = 0 AndAlso _
+           isGotoLabelBranch = 0 Then Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
         If isDefaultGroup <> 0 AndAlso Len(caseValues) <> 0 Then
             ' Both the matching labels and the unmatched path enter one body.
             ' Use the state-machine form so generated labels in that body are
             ' emitted once rather than duplicated in Case and Case Else.
             hasFallthrough = -1
         End If
+        If isGotoLabelBranch <> 0 Then hasFallthrough = -1
 
-        Dim branchBody As String = ""
+        Dim branchBody As String = branchLabelPrefix
         Dim branchReturns As Long = 0
         Dim branchBreaks As Long = 0
         Dim branchStatementCount As Long = 0
@@ -300,7 +484,8 @@ Private Function ParseSimpleSwitchStatement( _
             SkipCSpaces(sourceText, parsePosition)
             If parsePosition > Len(sourceText) Then Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
             If Asc(sourceText, parsePosition) = Asc("}") OrElse _
-               IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 Then Exit While
+               IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 OrElse _
+               IsSimpleSwitchLabelPrefix(sourceText, parsePosition) <> 0 Then Exit While
 
             Dim returnPosition As Long = parsePosition
             Dim returnExpression As String
@@ -338,6 +523,12 @@ Private Function ParseSimpleSwitchStatement( _
                 branchReturns = -1
             ElseIf context.branchJump <> 0 Then
                 branchBreaks = -1
+                If Left(LCase(LTrim(statementText)), 5) = "goto " Then
+                    ' Keep parsing the branch so a following in-switch label
+                    ' can receive gotos from earlier case groups.
+                    context.branchJump = 0
+                    Continue While
+                End If
                 Exit While
             End If
         Wend
@@ -351,7 +542,9 @@ Private Function ParseSimpleSwitchStatement( _
         Wend
         If parsePosition <= Len(sourceText) AndAlso _
            Asc(sourceText, parsePosition) <> Asc("}") AndAlso _
-           IsSimpleSwitchLabel(sourceText, parsePosition) = 0 Then
+           IsSimpleSwitchLabel(sourceText, parsePosition) = 0 AndAlso _
+           IsSimpleSwitchLabelPrefix(sourceText, parsePosition) = 0 AndAlso _
+           IsSimpleStandaloneSwitchLabel(sourceText, parsePosition) = 0 Then
             If Asc(sourceText, parsePosition) <> Asc("{") OrElse _
                SimpleBlockContainsSwitchLabel( _
                    sourceText, parsePosition) = 0 Then _
@@ -368,16 +561,20 @@ Private Function ParseSimpleSwitchStatement( _
                 callableNames(), callableCount, parameterNames(), _
                 parameterAliases(), parameterTypes(), symbolCount, locals(), _
                 localCount, preambleTerminates) = 0 OrElse _
-               preambleTerminates <> 0 OrElse context.branchJump <> 0 Then _
-                Return ReportSimpleSwitchFailure( _
-                    context, sourceText, parsePosition)
+               preambleTerminates <> 0 OrElse context.branchJump <> 0 Then
+                RecordSimpleBodyFailure( _
+                    context, "unsupported-switch-case-preamble", _
+                    "could not translate nested switch preamble: " & _
+                    Left(Mid(sourceText, parsePosition), 160))
+                Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
+            End If
             Dim preambleLine As String = Trim(preambleText)
             If preambleLine <> "" Then
                 If preambleLine <> "' C nested switch-case scope" AndAlso _
-                   (preambleLine <> "' C automatic storage declaration" AndAlso _
+                   IsSimpleSwitchStorageAnnotation(preambleLine) = 0 AndAlso _
                     (Left(LCase(preambleLine), 4) <> "dim " OrElse _
                      InStr(preambleLine, "=") <> 0 OrElse _
-                     InStr(preambleLine, "(") <> 0)) Then _
+                    InStr(preambleLine, "(") <> 0) Then _
                     Return ReportSimpleSwitchFailure( _
                         context, sourceText, parsePosition)
                 If switchPreamble <> "" Then switchPreamble &= Chr(10)
@@ -388,7 +585,8 @@ Private Function ParseSimpleSwitchStatement( _
                 SkipCSpaces(sourceText, parsePosition)
                 If parsePosition > Len(sourceText) OrElse _
                    Asc(sourceText, parsePosition) = Asc("}") OrElse _
-                   IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 Then _
+                   IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 OrElse _
+                   IsSimpleSwitchLabelPrefix(sourceText, parsePosition) <> 0 Then _
                     Exit While
                 If Asc(sourceText, parsePosition) = Asc(";") Then
                     parsePosition += 1
@@ -402,12 +600,18 @@ Private Function ParseSimpleSwitchStatement( _
                     callableNames(), callableCount, parameterNames(), _
                     parameterAliases(), parameterTypes(), symbolCount, locals(), _
                     localCount, preambleTerminates) = 0 OrElse _
-                   preambleTerminates <> 0 OrElse context.branchJump <> 0 Then _
+                   preambleTerminates <> 0 OrElse context.branchJump <> 0 Then
+                    RecordSimpleBodyFailure( _
+                        context, "unsupported-nested-switch-preamble", _
+                        "could not translate nested switch declaration: " & _
+                        Left(Mid(sourceText, parsePosition), 160))
                     Return ReportSimpleSwitchFailure( _
                         context, sourceText, parsePosition)
+                End If
                 preambleLine = Trim(preambleText)
                 If preambleLine <> "" Then
-                    If preambleLine <> "' C automatic storage declaration" AndAlso _
+                    If preambleLine <> "' C nested switch-case scope" AndAlso _
+                       IsSimpleSwitchStorageAnnotation(preambleLine) = 0 AndAlso _
                        (Left(LCase(preambleLine), 4) <> "dim " OrElse _
                         InStr(preambleLine, "=") <> 0 OrElse _
                         InStr(preambleLine, "(") <> 0) Then _
@@ -420,10 +624,14 @@ Private Function ParseSimpleSwitchStatement( _
         End If
         If parsePosition <= Len(sourceText) AndAlso _
            Asc(sourceText, parsePosition) <> Asc("}") AndAlso _
-           IsSimpleSwitchLabel(sourceText, parsePosition) = 0 Then _
+           IsSimpleSwitchLabel(sourceText, parsePosition) = 0 AndAlso _
+           IsSimpleSwitchLabelPrefix(sourceText, parsePosition) = 0 AndAlso _
+           IsSimpleStandaloneSwitchLabel(sourceText, parsePosition) = 0 Then _
             Return ReportSimpleSwitchFailure(context, sourceText, parsePosition)
         Dim fallsThrough As Long = 0
-        If IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 AndAlso _
+        If (IsSimpleSwitchLabel(sourceText, parsePosition) <> 0 OrElse _
+            IsSimpleSwitchLabelPrefix(sourceText, parsePosition) <> 0 OrElse _
+            IsSimpleStandaloneSwitchLabel(sourceText, parsePosition) <> 0) AndAlso _
            branchReturns = 0 AndAlso branchBreaks = 0 Then
             fallsThrough = -1
             hasFallthrough = -1

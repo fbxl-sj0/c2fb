@@ -107,6 +107,34 @@ Private Function ParseGenericHeaderDeclaratorTokens( _
        lastToken - firstToken + 1 >= MAX_TYPE_WORDS Then Return 0
 
     For declaratorStart As Long = firstToken + 1 To lastToken
+        Dim declaratorInsideAtomicType As Long = 0
+        Dim atomicSpecifier As Long = firstToken
+        While atomicSpecifier <= declaratorStart
+            If tokens(atomicSpecifier) = "_Atomic" AndAlso _
+               atomicSpecifier < lastToken AndAlso _
+               tokens(atomicSpecifier + 1) = "(" Then
+                Dim nestingDepth As Long = 1
+                Dim closingToken As Long = atomicSpecifier + 2
+                While closingToken <= lastToken AndAlso nestingDepth > 0
+                    If tokens(closingToken) = "(" Then
+                        nestingDepth += 1
+                    ElseIf tokens(closingToken) = ")" Then
+                        nestingDepth -= 1
+                    End If
+                    If nestingDepth > 0 Then closingToken += 1
+                Wend
+                If nestingDepth <> 0 Then Return 0
+                If declaratorStart >= atomicSpecifier AndAlso _
+                   declaratorStart <= closingToken Then
+                    declaratorInsideAtomicType = -1
+                    Exit While
+                End If
+                atomicSpecifier = closingToken + 1
+            Else
+                atomicSpecifier += 1
+            End If
+        Wend
+        If declaratorInsideAtomicType <> 0 Then Continue For
         If IsCFunctionReturnTypePrefix( _
             tokens(), firstToken, declaratorStart - 1) = 0 Then Continue For
         Dim position As Long = declaratorStart
@@ -276,7 +304,7 @@ Private Function TranslateGenericModuleStaticAddressInitializer( _
     ByRef translation As C2fbTranslationContext, _
     ByVal sourceText As String, ByVal isCallbackObject As Long, _
     ByVal targetPointerType As String, _
-    ByRef initialValue As String _
+    ByRef initialValue As String, ByVal selfSourceName As String _
 ) As Long
     initialValue = ""
     sourceText = GenericMacroStripOuterParentheses(Trim(sourceText))
@@ -291,6 +319,11 @@ Private Function TranslateGenericModuleStaticAddressInitializer( _
        IsIdentifierToken(tokens(1)) <> 0 Then
         sourceName = tokens(1)
         isAddressOfObject = -1
+        If selfSourceName <> "" AndAlso sourceName = selfSourceName Then
+            initialValue = "CPtr(" & targetPointerType & ", @" & _
+                "__C2FB_STATIC_SELF_ADDRESS__" & ")"
+            Return -1
+        End If
     ElseIf tokenCount >= 5 AndAlso tokens(0) = "&" AndAlso _
            IsIdentifierToken(tokens(1)) <> 0 AndAlso tokens(2) = "[" Then
         sourceName = tokens(1)
@@ -392,6 +425,22 @@ Private Function TranslateGenericModuleStaticAddressInitializer( _
 
     Dim symbolIndex As Long = _
         GenericHeaderSymbolIndexInContext(translation, sourceName)
+    If symbolIndex < 0 AndAlso isAddressOfObject <> 0 Then
+        ' Body source units keep external objects in their own translation
+        ' context, separate from generic-header declarations. A global
+        ' pointer initializer can still take the address of that C object.
+        For objectIndex As Long = 0 To _
+            translation.body.externalObjectCount - 1
+            With translation.body.externalObjects(objectIndex)
+                If .sourceName = sourceName AndAlso .isAmbiguous = 0 AndAlso _
+                   .freeBasicName <> "" AndAlso .isArray = 0 Then
+                    initialValue = "CPtr(" & targetPointerType & ", @" & _
+                        .freeBasicName & ")"
+                    Return -1
+                End If
+            End With
+        Next
+    End If
     If symbolIndex < 0 Then Return 0
     With translation.symbolTable.symbols(symbolIndex)
         Select Case .kind
@@ -408,6 +457,23 @@ Private Function TranslateGenericModuleStaticAddressInitializer( _
     Return -1
 End Function
 
+Private Function ResolveGenericStaticSelfAddressPlaceholder( _
+    ByVal sourceText As String, ByVal freeBasicName As String _
+) As String
+    Const placeholder As String = "__C2FB_STATIC_SELF_ADDRESS__"
+    Dim remainingText As String = sourceText
+    Dim resolvedText As String
+    Dim placeholderPosition As Long = InStr(remainingText, placeholder)
+    While placeholderPosition > 0
+        resolvedText &= Left(remainingText, placeholderPosition - 1) & _
+            freeBasicName
+        remainingText = Mid(remainingText, _
+            placeholderPosition + Len(placeholder))
+        placeholderPosition = InStr(remainingText, placeholder)
+    Wend
+    Return resolvedText & remainingText
+End Function
+
 Private Function ReadGenericStaticStringEscape( _
     ByVal sourceText As String, ByRef position As Long, _
     ByRef byteValue As Long _
@@ -417,6 +483,8 @@ Private Function ReadGenericStaticStringEscape( _
     Dim escapedByte As Long = Asc(sourceText, position)
     position += 1
     Select Case escapedByte
+    ' Match the GCC extension used by terminal-control strings in RTLIB.
+    Case Asc("e"): byteValue = 27
     Case Asc("a"): byteValue = 7
     Case Asc("b"): byteValue = 8
     Case Asc("t"): byteValue = 9
@@ -505,6 +573,352 @@ Private Function ReadGenericStaticStringBytes( _
     Return CInt(position > Len(sourceText)) * -1
 End Function
 
+Private Function AppendGenericWideCodeUnit( _
+    ByVal codeUnit As Long, values() As Long, _
+    ByRef codeUnitCount As Long, ByRef capacity As Long _
+) As Long
+    If codeUnitCount >= MAX_GENERIC_STATIC_INITIALIZER_VALUES Then Return 0
+    If codeUnitCount >= capacity Then
+        If capacity > MAX_GENERIC_STATIC_INITIALIZER_VALUES \ 2 Then
+            capacity = MAX_GENERIC_STATIC_INITIALIZER_VALUES
+        Else
+            capacity *= 2
+        End If
+        ReDim Preserve values(0 To capacity - 1)
+    End If
+    values(codeUnitCount) = codeUnit
+    codeUnitCount += 1
+    Return -1
+End Function
+
+Private Function AppendGenericWideCodePoint( _
+    ByVal codePoint As Long, ByVal wcharSize As Long, values() As Long, _
+    ByRef codeUnitCount As Long, ByRef capacity As Long _
+) As Long
+    If codePoint < 0 OrElse codePoint > &H10FFFF OrElse _
+       (codePoint >= &HD800 AndAlso codePoint <= &HDFFF) Then Return 0
+    If wcharSize = 4 Then
+        Return AppendGenericWideCodeUnit( _
+            codePoint, values(), codeUnitCount, capacity)
+    End If
+    If wcharSize <> 2 Then Return 0
+
+    If codePoint <= &HFFFF Then
+        Return AppendGenericWideCodeUnit( _
+            codePoint, values(), codeUnitCount, capacity)
+    End If
+    codePoint -= &H10000
+    If AppendGenericWideCodeUnit( _
+        &HD800 + (codePoint \ 1024), values(), _
+        codeUnitCount, capacity) = 0 Then Return 0
+    Return AppendGenericWideCodeUnit( _
+        &HDC00 + (codePoint And 1023), values(), _
+        codeUnitCount, capacity)
+End Function
+
+Private Function ReadGenericWideStringEscape( _
+    ByVal sourceText As String, ByRef position As Long, _
+    ByRef codePoint As Long _
+) As Long
+    position += 1
+    If position > Len(sourceText) Then Return 0
+    Dim escapedByte As Long = Asc(sourceText, position)
+    position += 1
+    Select Case escapedByte
+    Case Asc("e"): codePoint = 27
+    Case Asc("a"): codePoint = 7
+    Case Asc("b"): codePoint = 8
+    Case Asc("t"): codePoint = 9
+    Case Asc("n"): codePoint = 10
+    Case Asc("v"): codePoint = 11
+    Case Asc("f"): codePoint = 12
+    Case Asc("r"): codePoint = 13
+    Case Asc(Chr(92)), Asc("'"), Asc(Chr(34)), Asc("?")
+        codePoint = escapedByte
+    Case Asc("u"), Asc("U")
+        Dim digitCount As Long = IIf(escapedByte = Asc("u"), 4, 8)
+        codePoint = 0
+        For digitIndex As Long = 1 To digitCount
+            If position > Len(sourceText) Then Return 0
+            Dim digit As Long = SimpleDigitValue(Asc(sourceText, position))
+            If digit < 0 OrElse digit >= 16 OrElse _
+               codePoint > (&H10FFFF - digit) \ 16 Then Return 0
+            codePoint = codePoint * 16 + digit
+            position += 1
+        Next
+        If codePoint >= &HD800 AndAlso codePoint <= &HDFFF Then Return 0
+    Case Asc("x")
+        codePoint = 0
+        Dim digitCount As Long = 0
+        While position <= Len(sourceText)
+            Dim digit As Long = SimpleDigitValue(Asc(sourceText, position))
+            If digit < 0 OrElse digit >= 16 Then Exit While
+            If codePoint > (&H10FFFF - digit) \ 16 Then Return 0
+            codePoint = codePoint * 16 + digit
+            position += 1
+            digitCount += 1
+        Wend
+        If digitCount = 0 Then Return 0
+    Case Asc("0") To Asc("7")
+        position -= 1
+        codePoint = 0
+        Dim digitCount As Long = 0
+        While position <= Len(sourceText) AndAlso digitCount < 3
+            Dim digit As Long = Asc(sourceText, position) - Asc("0")
+            If digit < 0 OrElse digit > 7 Then Exit While
+            codePoint = codePoint * 8 + digit
+            position += 1
+            digitCount += 1
+        Wend
+    Case Else
+        Return 0
+    End Select
+    Return -1
+End Function
+
+Private Function ReadGenericUtf8Scalar( _
+    ByVal sourceText As String, ByRef position As Long, _
+    ByRef codePoint As Long _
+) As Long
+    If position > Len(sourceText) Then Return 0
+    Dim firstByte As Long = Asc(sourceText, position)
+    If firstByte <= &H7F Then
+        If firstByte = 0 OrElse firstByte = 10 OrElse firstByte = 13 Then _
+            Return 0
+        codePoint = firstByte
+        position += 1
+        Return -1
+    End If
+
+    Dim continuationCount As Long
+    Dim minimumCodePoint As Long
+    Select Case firstByte
+    Case &HC2 To &HDF
+        continuationCount = 1
+        minimumCodePoint = &H80
+        codePoint = firstByte And &H1F
+    Case &HE0 To &HEF
+        continuationCount = 2
+        minimumCodePoint = &H800
+        codePoint = firstByte And &HF
+    Case &HF0 To &HF4
+        continuationCount = 3
+        minimumCodePoint = &H10000
+        codePoint = firstByte And &H7
+    Case Else
+        Return 0
+    End Select
+
+    For byteIndex As Long = 1 To continuationCount
+        If position + byteIndex > Len(sourceText) Then Return 0
+        Dim continuation As Long = Asc(sourceText, position + byteIndex)
+        If continuation < &H80 OrElse continuation > &HBF Then Return 0
+        If byteIndex = 1 Then
+            If (firstByte = &HE0 AndAlso continuation < &HA0) OrElse _
+               (firstByte = &HED AndAlso continuation > &H9F) OrElse _
+               (firstByte = &HF0 AndAlso continuation < &H90) OrElse _
+               (firstByte = &HF4 AndAlso continuation > &H8F) Then Return 0
+        End If
+        codePoint = codePoint * 64 + (continuation - &H80)
+    Next
+    If codePoint < minimumCodePoint OrElse codePoint > &H10FFFF OrElse _
+       (codePoint >= &HD800 AndAlso codePoint <= &HDFFF) Then Return 0
+    position += continuationCount + 1
+    Return -1
+End Function
+
+Private Function ReadGenericStaticWideStringCodeUnits( _
+    ByVal sourceText As String, ByVal wcharSize As Long, _
+    values() As Long, ByRef codeUnitCount As Long _
+) As Long
+    codeUnitCount = 0
+    sourceText = Trim(sourceText)
+    If sourceText = "" OrElse (wcharSize <> 2 AndAlso wcharSize <> 4) Then _
+        Return 0
+
+    Dim capacity As Long = 16
+    ReDim values(0 To capacity - 1)
+    Dim position As Long = 1
+    Do
+        SkipCSpaces(sourceText, position)
+        If Mid(sourceText, position, 1) <> "L" Then Return 0
+        position += 1
+        If Mid(sourceText, position, 1) <> Chr(34) Then Return 0
+        position += 1
+        Dim hasClosingQuote As Long = 0
+        While position <= Len(sourceText)
+            If Asc(sourceText, position) = Asc(Chr(34)) Then
+                position += 1
+                hasClosingQuote = -1
+                Exit While
+            End If
+
+            Dim codePoint As Long
+            If Asc(sourceText, position) = Asc(Chr(92)) Then
+                If ReadGenericWideStringEscape( _
+                    sourceText, position, codePoint) = 0 Then Return 0
+            Else
+                If ReadGenericUtf8Scalar( _
+                    sourceText, position, codePoint) = 0 Then Return 0
+            End If
+            If AppendGenericWideCodePoint( _
+                codePoint, wcharSize, values(), codeUnitCount, capacity) = 0 Then _
+                Return 0
+        Wend
+        If hasClosingQuote = 0 Then Return 0
+        SkipCSpaces(sourceText, position)
+        If position > Len(sourceText) Then Exit Do
+    Loop
+
+    If AppendGenericWideCodeUnit( _
+        0, values(), codeUnitCount, capacity) = 0 Then Return 0
+    Return -1
+End Function
+
+Private Function TranslateGenericWideCharacterArrayInitializer( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceText As String, ByVal freeBasicType As String, _
+    ByVal isUnsizedArray As Long, ByRef arrayCount As Long, _
+    ByRef initialValue As String _
+) As Long
+    Dim cWideCharacterSize As Long = GenericHeaderPreprocessorSizeValue( _
+        translation, "__SIZEOF_WCHAR_T__")
+    Dim freeBasicCharacterSize As Long = GenericHeaderFreeBasicScalarSize( _
+        translation, freeBasicType)
+    If (cWideCharacterSize <> 2 AndAlso cWideCharacterSize <> 4) OrElse _
+       freeBasicCharacterSize <> cWideCharacterSize Then Return 0
+
+    Dim codeUnits() As Long
+    Dim codeUnitCount As Long
+    If ReadGenericStaticWideStringCodeUnits( _
+        sourceText, cWideCharacterSize, codeUnits(), codeUnitCount) = 0 Then _
+        Return 0
+    If isUnsizedArray <> 0 Then
+        arrayCount = codeUnitCount
+    ElseIf arrayCount <= 0 Then
+        Return 0
+    ElseIf codeUnitCount > arrayCount Then
+        ' C permits a fixed wide-character array to omit the literal's final
+        ' NUL when its bound exactly matches the preceding code units.
+        If codeUnitCount - 1 <> arrayCount Then Return 0
+        codeUnitCount -= 1
+    End If
+    If codeUnitCount > arrayCount Then Return 0
+
+    initialValue = "{"
+    For valueIndex As Long = 0 To codeUnitCount - 1
+        If valueIndex > 0 Then initialValue &= ", "
+        initialValue &= Trim(Str(codeUnits(valueIndex)))
+    Next
+    initialValue &= "}"
+    Return -1
+End Function
+
+Private Declare Function GenericBodyGeneratedNameExists( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceName As String _
+) As Long
+
+Private Function TranslateGenericWideStringLiteralPointer( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceText As String, ByVal freeBasicPointerType As String, _
+    ByRef initialValue As String _
+) As Long
+    initialValue = ""
+    freeBasicPointerType = Trim(freeBasicPointerType)
+    If Right(freeBasicPointerType, 4) <> " Ptr" Then Return 0
+
+    Dim elementType As String = Trim(Left( _
+        freeBasicPointerType, Len(freeBasicPointerType) - 4))
+    If Left(elementType, 6) = "Const " Then _
+        elementType = Trim(Mid(elementType, 7))
+    Dim aliasStorageType As String = GenericHeaderTypeAliasStorageTypeInHeader( _
+        translation.genericC.header, elementType, 0)
+    If aliasStorageType <> "" Then elementType = aliasStorageType
+    If Left(elementType, 6) = "Const " Then _
+        elementType = Trim(Mid(elementType, 7))
+
+    Dim cWideCharacterSize As Long = GenericHeaderPreprocessorSizeValue( _
+        translation, "__SIZEOF_WCHAR_T__")
+    Dim freeBasicCharacterSize As Long = GenericHeaderFreeBasicScalarSize( _
+        translation, elementType)
+    If cWideCharacterSize <= 0 Then
+        ' Body source units retain the caller's wchar_t type map, while the
+        ' generic-header size table may not contain the C compiler builtin.
+        ' Use that explicit FreeBASIC scalar mapping as the target width.
+        cWideCharacterSize = freeBasicCharacterSize
+    End If
+    If (cWideCharacterSize <> 2 AndAlso cWideCharacterSize <> 4) OrElse _
+       freeBasicCharacterSize <> cWideCharacterSize Then Return 0
+
+    Dim codeUnits() As Long
+    Dim codeUnitCount As Long
+    If ReadGenericStaticWideStringCodeUnits( _
+        sourceText, cWideCharacterSize, codeUnits(), codeUnitCount) = 0 Then _
+        Return 0
+
+    Dim initializer As String
+    For valueIndex As Long = 0 To codeUnitCount - 1
+        If valueIndex > 0 Then initializer &= ", "
+        initializer &= Trim(Str(codeUnits(valueIndex)))
+    Next
+    Dim storageName As String
+    Do
+        storageName = "c2fb_internal_static_wchar_array_" & _
+            Trim(Str(translation.body.generatedStaticStorageSerial))
+        translation.body.generatedStaticStorageSerial += 1
+    Loop While GenericBodyGeneratedNameExists(translation, storageName) <> 0
+
+    translation.body.generatedStaticDeclarations &= _
+        "Private Dim Shared " & storageName & "(0 To " & _
+        Trim(Str(codeUnitCount - 1)) & ") As " & elementType & _
+        " = {" & initializer & "}" & Chr(10)
+    initialValue = "CPtr(" & freeBasicPointerType & ", @" & _
+        storageName & "(0))"
+    Return -1
+End Function
+
+Private Function ReadGenericStaticCharacterArrayBytes( _
+    ByVal sourceText As String, values() As Long, _
+    ByRef byteCount As Long _
+) As Long
+    byteCount = 0
+    Dim parts() As String
+    Dim partCount As Long
+    If SplitSimpleCList( _
+        sourceText, parts(), partCount, 0, _
+        MAX_GENERIC_STATIC_INITIALIZER_VALUES) = 0 OrElse _
+       partCount <= 0 Then Return 0
+
+    ReDim values(0 To partCount - 1)
+    For partIndex As Long = 0 To partCount - 1
+        Dim literal As String = Trim(parts(partIndex))
+        Dim position As Long = 1
+        If position > Len(literal) OrElse _
+           Asc(literal, position) <> Asc("'") Then Return 0
+        position += 1
+        If position > Len(literal) Then Return 0
+
+        Dim byteValue As Long
+        If Asc(literal, position) = Asc(Chr(92)) Then
+            If ReadGenericStaticStringEscape( _
+                literal, position, byteValue) = 0 Then Return 0
+        Else
+            byteValue = Asc(literal, position)
+            If byteValue < 32 OrElse byteValue > 126 Then Return 0
+            position += 1
+        End If
+        If position > Len(literal) OrElse _
+           Asc(literal, position) <> Asc("'") Then Return 0
+        position += 1
+        SkipCSpaces(literal, position)
+        If position <= Len(literal) Then Return 0
+        values(partIndex) = byteValue
+    Next
+    byteCount = partCount
+    Return -1
+End Function
+
 Private Function TranslateGenericCharacterArrayInitializer( _
     ByVal sourceText As String, ByVal isUnsizedArray As Long, _
     ByVal useStringStorage As Long, ByRef arrayCount As Long, _
@@ -552,6 +966,41 @@ Private Function TranslateGenericCharacterArrayInitializer( _
         initialValue &= "0"
     End If
     ' FreeBASIC zero-fills the remaining elements of a static array initializer.
+    initialValue &= "}"
+    Return -1
+End Function
+
+Private Function TranslateGenericCharacterArrayBytesInitializer( _
+    byteValues() As Long, ByVal byteCount As Long, _
+    ByVal isUnsizedArray As Long, ByVal useStringStorage As Long, _
+    ByRef arrayCount As Long, ByRef initialValue As String _
+) As Long
+    If byteCount <= 0 Then Return 0
+    If isUnsizedArray <> 0 Then arrayCount = byteCount
+    If arrayCount < byteCount OrElse arrayCount <= 0 Then Return 0
+
+    If useStringStorage <> 0 Then
+        initialValue = "!" & Chr(34)
+        For byteIndex As Long = 0 To arrayCount - 1
+            Dim byteValue As Long = 0
+            If byteIndex < byteCount Then byteValue = byteValues(byteIndex)
+            If byteValue >= 32 AndAlso byteValue <= 126 AndAlso _
+               byteValue <> Asc(Chr(92)) AndAlso byteValue <> Asc(Chr(34)) Then
+                initialValue &= Chr(byteValue)
+            Else
+                initialValue &= Chr(92) & Right( _
+                    "00" & Trim(Str(byteValue)), 3)
+            End If
+        Next
+        initialValue &= Chr(34)
+        Return -1
+    End If
+
+    initialValue = "{"
+    For byteIndex As Long = 0 To byteCount - 1
+        If byteIndex > 0 Then initialValue &= ", "
+        initialValue &= Trim(Str(byteValues(byteIndex)))
+    Next
     initialValue &= "}"
     Return -1
 End Function
@@ -735,7 +1184,13 @@ End Function
 Declare Function TranslateGenericRecordModuleStaticInitializer( _
     ByRef translation As C2fbTranslationContext, _
     ByVal sourceText As String, ByVal freeBasicType As String, _
-    ByRef initialValue As String _
+    ByRef initialValue As String, ByVal selfSourceName As String _
+) As Long
+
+Declare Function GenericRecordBindingForStaticInitializer( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal freeBasicType As String, _
+    ByRef recordBinding As C2fbRecordBindingModel _
 ) As Long
 
 Private Function EvaluateGenericArrayInitializerIndex( _
@@ -799,18 +1254,114 @@ Private Function ParseGenericArrayInitializerDesignator( _
     Return 1
 End Function
 
+Private Function TranslateGenericCharacterMatrixInitializer( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceText As String, _
+    ByVal rowCount As Long, ByVal rowWidth As Long, _
+    ByRef initialValue As String _
+) As Long
+    initialValue = ""
+    If rowCount < 1 OrElse rowWidth < 1 OrElse _
+       rowCount > MAX_GENERIC_STATIC_INITIALIZER_VALUES \ rowWidth Then Return 0
+
+    sourceText = Trim(sourceText)
+    If Left(sourceText, 1) <> "{" Then Return 0
+    Dim closingBrace As Long = 1
+    If ScanSimpleExpressionGroup( _
+        sourceText, closingBrace, Asc("{"), Asc("}")) = 0 OrElse _
+       Trim(Mid(sourceText, closingBrace)) <> "" Then Return 0
+    Dim initializerBody As String = Trim(Mid( _
+        sourceText, 2, closingBrace - 3))
+    If Right(initializerBody, 1) = "," Then _
+        initializerBody = RTrim(Left( _
+            initializerBody, Len(initializerBody) - 1))
+
+    Dim values() As String
+    Dim valueCount As Long
+    If SplitSimpleCList( _
+        initializerBody, values(), valueCount, 0, _
+        MAX_GENERIC_STATIC_INITIALIZER_VALUES) = 0 OrElse _
+       valueCount > rowCount Then Return 0
+
+    Dim rowInitializers() As String
+    ReDim rowInitializers(0 To rowCount - 1)
+    For rowIndex As Long = 0 To rowCount - 1
+        rowInitializers(rowIndex) = "{"
+        For byteIndex As Long = 0 To rowWidth - 1
+            If byteIndex > 0 Then rowInitializers(rowIndex) &= ", "
+            rowInitializers(rowIndex) &= "0"
+        Next
+        rowInitializers(rowIndex) &= "}"
+    Next
+
+    Dim nextRow As Long = 0
+    For valueIndex As Long = 0 To valueCount - 1
+        Dim firstRow As Long
+        Dim lastRow As Long
+        Dim stringText As String
+        Dim designatorStatus As Long = ParseGenericArrayInitializerDesignator( _
+            translation, values(valueIndex), firstRow, lastRow, stringText)
+        If designatorStatus < 0 Then Return 0
+        If designatorStatus = 0 Then
+            firstRow = nextRow
+            lastRow = firstRow
+            stringText = Trim(values(valueIndex))
+        End If
+        If firstRow < 0 OrElse lastRow < firstRow OrElse _
+           lastRow >= rowCount Then Return 0
+
+        Dim stringBytes() As Long
+        Dim stringByteCount As Long
+        If ReadGenericStaticStringBytes( _
+            stringText, stringBytes(), stringByteCount) = 0 OrElse _
+           stringByteCount > rowWidth Then Return 0
+
+        Dim rowInitializer As String = "{"
+        For byteIndex As Long = 0 To rowWidth - 1
+            If byteIndex > 0 Then rowInitializer &= ", "
+            If byteIndex < stringByteCount Then
+                rowInitializer &= Trim(Str(stringBytes(byteIndex)))
+            ElseIf byteIndex = stringByteCount AndAlso _
+                   stringByteCount < rowWidth Then
+                rowInitializer &= "0"
+            Else
+                rowInitializer &= "0"
+            End If
+        Next
+        rowInitializer &= "}"
+        For rowIndex As Long = firstRow To lastRow
+            rowInitializers(rowIndex) = rowInitializer
+        Next
+        nextRow = lastRow + 1
+    Next
+
+    initialValue = "{"
+    For rowIndex As Long = 0 To rowCount - 1
+        If rowIndex > 0 Then initialValue &= ", "
+        initialValue &= rowInitializers(rowIndex)
+    Next
+    initialValue &= "}"
+    Return -1
+End Function
+
 Private Function GenericModuleStaticTypeSizeInContext( _
     ByRef translation As C2fbTranslationContext, _
     ByVal sourceType As String, ByRef byteSize As Long, _
     ByVal depth As Long = 0 _
 ) As Long
     If depth >= 32 OrElse sourceType = "" Then Return 0
+    sourceType = Trim(sourceType)
+    ' This helper resolves type spellings in static initializers. A leading
+    ' dereference belongs to an unevaluated C expression such as sizeof(*p);
+    ' let the body parser resolve p's pointee layout instead of sizing p.
+    If Left(sourceType, 1) = "*" Then Return 0
     If LCase(Trim(sourceType)) = "long double" Then
-        byteSize = GenericHeaderPreprocessorSizeValue( _
-            translation, "__SIZEOF_LONG_DOUBLE__")
+        If GenericArrayBoundTypeSizeInContext( _
+            translation, sourceType, byteSize) <> 0 Then Return -1
         Return CInt(byteSize > 0) * -1
     End If
-    If GenericArrayBoundTypeSize(sourceType, byteSize) <> 0 Then Return -1
+    If GenericArrayBoundTypeSizeInContext( _
+        translation, sourceType, byteSize) <> 0 Then Return -1
 
     Dim typeTokens() As String
     Dim typeTokenCount As Long
@@ -895,6 +1446,57 @@ Private Function GenericModuleStaticObjectSizeInContext( _
     Return 0
 End Function
 
+Private Function GenericModuleStaticArrayElementSizeInContext( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceName As String, ByRef byteSize As Long _
+) As Long
+    byteSize = 0
+    Dim symbolIndex As Long = _
+        GenericHeaderSymbolIndexInContext(translation, sourceName)
+    If symbolIndex < 0 Then Return 0
+    With translation.symbolTable.symbols(symbolIndex)
+        If .kind <> GENERIC_SYMBOL_OBJECT OrElse _
+           .genericHeader.unsizedArray <> 0 OrElse _
+           .genericHeader.arrayCount <= 0 OrElse _
+           .genericHeader.freeBasicType = "" Then Return 0
+
+        If InStr(.genericHeader.freeBasicType, " Ptr") <> 0 Then
+            byteSize = GenericHeaderPreprocessorSizeValue( _
+                translation, "__SIZEOF_POINTER__")
+        Else
+            byteSize = GenericHeaderFreeBasicScalarSize( _
+                translation, .genericHeader.freeBasicType)
+            If byteSize <= 0 Then
+                byteSize = GenericHeaderSimpleRecordSizeInBytes( _
+                    translation, .genericHeader.freeBasicType)
+            End If
+        End If
+        Return CInt(byteSize > 0) * -1
+    End With
+    Return 0
+End Function
+
+Private Function GenericModuleStaticSizeofOperandInContext( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceOperand As String, ByRef byteSize As Long _
+) As Long
+    sourceOperand = Trim(sourceOperand)
+    If IsIdentifierToken(sourceOperand) <> 0 Then _
+        Return GenericModuleStaticObjectSizeInContext( _
+            translation, sourceOperand, byteSize)
+
+    Dim openingBracket As Long = InStr(sourceOperand, "[")
+    If openingBracket <= 1 Then Return 0
+    Dim sourceName As String = Trim(Left(sourceOperand, openingBracket - 1))
+    If IsIdentifierToken(sourceName) = 0 Then Return 0
+    Dim bracketEnd As Long = openingBracket
+    If ScanSimpleExpressionGroup( _
+        sourceOperand, bracketEnd, Asc("["), Asc("]")) = 0 OrElse _
+       Trim(Mid(sourceOperand, bracketEnd)) <> "" Then Return 0
+    Return GenericModuleStaticArrayElementSizeInContext( _
+        translation, sourceName, byteSize)
+End Function
+
 Private Function NormalizeGenericModuleStaticInitializerSizeof( _
     ByRef translation As C2fbTranslationContext, _
     ByVal sourceExpression As String, ByRef normalizedExpression As String _
@@ -950,20 +1552,46 @@ Private Function NormalizeGenericModuleStaticInitializerSizeof( _
     Return -1
 End Function
 
-Private Function NormalizeGenericStaticSingleValueHelperCalls( _
+Private Function NormalizeGenericStaticFloatingValueHelperCalls( _
     ByVal sourceExpression As String, ByRef normalizedExpression As String, _
+    ByVal helperName As String, ByVal targetType As String, _
     ByVal depth As Long = 0 _
 ) As Long
     normalizedExpression = ""
     If depth >= MAX_GENERIC_MACRO_EXPRESSION_DEPTH Then Return 0
-    Dim functionName As String = "__c2fb_single_value"
     Dim position As Long = 1
     Dim foundHelper As Long = 0
     While position <= Len(sourceExpression)
-        If Mid(sourceExpression, position, Len(functionName)) = functionName AndAlso _
+        Dim currentByte As Long = Asc(sourceExpression, position)
+        If currentByte = Asc(Chr(34)) OrElse currentByte = Asc("'") Then
+            ' Literal contents are data, even when they resemble helper calls.
+            Dim literalStart As Long = position
+            Dim quoteByte As Long = currentByte
+            position += 1
+            While position <= Len(sourceExpression)
+                currentByte = Asc(sourceExpression, position)
+                If currentByte = Asc(Chr(92)) Then
+                    position += 2
+                ElseIf currentByte = quoteByte Then
+                    If position < Len(sourceExpression) AndAlso _
+                       Asc(sourceExpression, position + 1) = quoteByte Then
+                        position += 2
+                    Else
+                        position += 1
+                        Exit While
+                    End If
+                Else
+                    position += 1
+                End If
+            Wend
+            normalizedExpression &= Mid( _
+                sourceExpression, literalStart, position - literalStart)
+            Continue While
+        End If
+        If Mid(sourceExpression, position, Len(helperName)) = helperName AndAlso _
            (position = 1 OrElse _
             IsIdentifierPart(Asc(sourceExpression, position - 1)) = 0) Then
-            Dim operandPosition As Long = position + Len(functionName)
+            Dim operandPosition As Long = position + Len(helperName)
             SkipCSpaces(sourceExpression, operandPosition)
             If operandPosition <= Len(sourceExpression) AndAlso _
                Asc(sourceExpression, operandPosition) = Asc("(") Then
@@ -976,10 +1604,11 @@ Private Function NormalizeGenericStaticSingleValueHelperCalls( _
                     groupEnd - operandPosition - 2))
                 If operand = "" Then Return 0
                 Dim normalizedOperand As String
-                If NormalizeGenericStaticSingleValueHelperCalls( _
-                    operand, normalizedOperand, depth + 1) = 0 Then _
+                If NormalizeGenericStaticFloatingValueHelperCalls( _
+                    operand, normalizedOperand, helperName, targetType, _
+                    depth + 1) = 0 Then _
                     normalizedOperand = operand
-                normalizedExpression &= "Cast(Single, " & _
+                normalizedExpression &= "Cast(" & targetType & ", " & _
                     normalizedOperand & ")"
                 position = groupEnd
                 foundHelper = -1
@@ -992,12 +1621,15 @@ Private Function NormalizeGenericStaticSingleValueHelperCalls( _
     Return foundHelper
 End Function
 
-Private Sub NormalizeGenericModuleStaticInitializerValue( _
+Private Sub NormalizeGenericStaticInitializerValue( _
     ByRef initialValue As String _
 )
     Dim normalizedValue As String
-    If NormalizeGenericStaticSingleValueHelperCalls( _
-        initialValue, normalizedValue) <> 0 Then _
+    If NormalizeGenericStaticFloatingValueHelperCalls( _
+        initialValue, normalizedValue, "__c2fb_single_value", "Single") <> 0 Then _
+        initialValue = normalizedValue
+    If NormalizeGenericStaticFloatingValueHelperCalls( _
+        initialValue, normalizedValue, "__c2fb_double_value", "Double") <> 0 Then _
         initialValue = normalizedValue
 End Sub
 
@@ -1074,13 +1706,39 @@ Private Function TranslateGenericModuleStaticInitializer( _
     ByVal isArray As Long, ByVal isPointerLike As Long, _
     ByVal isCallbackObject As Long, ByVal isCharacterArray As Long, _
     ByVal isUnsizedArray As Long, ByVal useStringStorage As Long, _
-    ByRef arrayCount As Long, ByRef initialValue As String _
+    ByRef arrayCount As Long, ByRef initialValue As String, _
+    ByVal selfSourceName As String _
 ) As Long
     sourceText = Trim(sourceText)
     initialValue = ""
     If sourceText = "" Then Return -1
+    If isArray = 0 AndAlso isPointerLike = 0 AndAlso _
+       isCallbackObject = 0 AndAlso _
+       (InStr(sourceText, "?") <> 0 OrElse _
+        InStr(sourceText, "'") <> 0) Then
+        Dim scalarSize As Long = GenericHeaderFreeBasicScalarSize( _
+            translation, freeBasicType)
+        Dim integerValue As Long
+        If scalarSize > 0 AndAlso EvaluateGenericEnumIntegerValue( _
+            translation, sourceText, integerValue) <> 0 Then
+            Dim integerType As String = freeBasicType
+            If Left(integerType, 6) = "Const " Then _
+                integerType = Mid(integerType, 7)
+            ' Fold deeply nested integer conditionals before ordinary lowering
+            ' can emit an empty initializer for a source-level macro expression.
+            initialValue = "Cast(" & integerType & ", " & _
+                Trim(Str(integerValue)) & ")"
+            Return -1
+        End If
+    End If
     If GenericModuleStaticBooleanKeywordValue( _
         translation, sourceText, initialValue) <> 0 Then Return -1
+
+    If isArray <> 0 AndAlso Left(sourceText, 2) = "L" & Chr(34) Then
+        Return TranslateGenericWideCharacterArrayInitializer( _
+            translation, sourceText, freeBasicType, isUnsizedArray, _
+            arrayCount, initialValue)
+    End If
 
     If sourceText = "{0}" Then
         ' Module-level FreeBASIC storage starts zeroed, matching C's aggregate
@@ -1089,10 +1747,17 @@ Private Function TranslateGenericModuleStaticInitializer( _
     End If
 
     If isArray = 0 AndAlso isPointerLike = 0 AndAlso _
-       Left(sourceText, 1) = "{" AndAlso _
-       TranslateGenericRecordModuleStaticInitializer( _
-           translation, sourceText, freeBasicType, initialValue) <> 0 Then _
-        Return -1
+       Left(sourceText, 1) = "{" Then
+        Dim recordBinding As C2fbRecordBindingModel
+        If GenericRecordBindingForStaticInitializer( _
+            translation, freeBasicType, recordBinding) <> 0 Then
+            ' Once this is known to be a record initializer, do not let the
+            ' scalar brace fallback turn a rejected field into a partial tuple.
+            Return TranslateGenericRecordModuleStaticInitializer( _
+                translation, sourceText, freeBasicType, initialValue, _
+                selfSourceName)
+        End If
+    End If
 
     If Left(sourceText, 1) = "{" Then
         Dim closingBrace As Long = 1
@@ -1115,6 +1780,14 @@ Private Function TranslateGenericModuleStaticInitializer( _
                 Return TranslateGenericCharacterArrayInitializer( _
                     initializerBody, isUnsizedArray, useStringStorage, _
                     arrayCount, initialValue)
+            End If
+            Dim characterBytes() As Long
+            Dim characterByteCount As Long
+            If ReadGenericStaticCharacterArrayBytes( _
+                initializerBody, characterBytes(), characterByteCount) <> 0 Then
+                Return TranslateGenericCharacterArrayBytesInitializer( _
+                    characterBytes(), characterByteCount, isUnsizedArray, _
+                    useStringStorage, arrayCount, initialValue)
             End If
         End If
         Dim values() As String
@@ -1195,7 +1868,7 @@ Private Function TranslateGenericModuleStaticInitializer( _
                 If TranslateGenericModuleStaticInitializer( _
                     translation, elementText, freeBasicType, 0, _
                     isPointerLike, isCallbackObject, 0, 0, 0, arrayCount, _
-                    translatedElement) = 0 Then Return 0
+                    translatedElement, selfSourceName) = 0 Then Return 0
                 For elementIndex As Long = firstIndex To lastIndex
                     translatedArrayValues(elementIndex) = translatedElement
                 Next
@@ -1217,7 +1890,7 @@ Private Function TranslateGenericModuleStaticInitializer( _
             If TranslateGenericModuleStaticInitializer( _
                 translation, values(valueIndex), freeBasicType, 0, _
                 isPointerLike, isCallbackObject, 0, 0, 0, arrayCount, _
-                translatedValue) = 0 Then Return 0
+                translatedValue, selfSourceName) = 0 Then Return 0
             If valueIndex > 0 Then translatedValues &= ", "
             translatedValues &= translatedValue
         Next
@@ -1262,7 +1935,22 @@ Private Function TranslateGenericModuleStaticInitializer( _
         Return -1
     End If
     If TranslateGenericModuleStaticAddressInitializer( _
-        translation, sourceText, isCallbackObject, freeBasicType, initialValue) <> 0 Then Return -1
+        translation, sourceText, isCallbackObject, freeBasicType, initialValue, _
+        selfSourceName) <> 0 Then Return -1
+
+    If translation.target.profile = C2FB_TARGET_GENERIC AndAlso _
+       InStr(sourceText, "sizeof") <> 0 Then
+        Dim normalizedSizeof As String
+        ' C static initializers need target-ABI constant sizes before their
+        ' types are mapped to FreeBASIC aliases, some of which are opaque.
+        If (NormalizeGenericModuleStaticInitializerSizeof( _
+                translation, sourceText, normalizedSizeof) <> 0 OrElse _
+            NormalizeGenericArrayBoundSizeof( _
+                translation, sourceText, normalizedSizeof) <> 0) AndAlso _
+           TranslateGenericHeaderIntegerExpression( _
+               translation, normalizedSizeof, initialValue, 0, -1) <> 0 Then _
+            Return -1
+    End If
 
     Dim sizeofParameterNames(0 To 0) As String
     Dim sizeofFreeParameterNames(0 To 0) As String
@@ -1278,19 +1966,6 @@ Private Function TranslateGenericModuleStaticInitializer( _
             initialValue = enumExpression
             Return -1
         End If
-    End If
-
-    If translation.target.profile = C2FB_TARGET_GENERIC AndAlso _
-       InStr(sourceText, "sizeof") <> 0 Then
-        Dim normalizedSizeof As String
-        ' String-literal sizeof is an integer constant expression in C.
-        If (NormalizeGenericModuleStaticInitializerSizeof( _
-                translation, sourceText, normalizedSizeof) <> 0 OrElse _
-            NormalizeGenericArrayBoundSizeof( _
-                translation, sourceText, normalizedSizeof) <> 0) AndAlso _
-           TranslateGenericHeaderIntegerExpression( _
-               translation, normalizedSizeof, initialValue, 0, -1) <> 0 Then _
-            Return -1
     End If
 
     Dim scalarCastExpression As String = _
@@ -1313,7 +1988,7 @@ Private Function TranslateGenericModuleStaticInitializer( _
                 translation, scalarCastExpression, initialValue, -1) <> 0 Then _
                 ' Resolve C scalar casts before the integer-only path, which
                 ' can otherwise preserve the original cast syntax verbatim.
-                NormalizeGenericModuleStaticInitializerValue(initialValue)
+                NormalizeGenericStaticInitializerValue(initialValue)
                 Return -1
             End If
         End If
@@ -1327,18 +2002,30 @@ Private Function TranslateGenericModuleStaticInitializer( _
            GenericModuleStaticInitializerHasCTypeCast( _
                translation, sourceText) <> 0 AndAlso _
            TranslateGenericHeaderMacroExpression( _
-               translation, sourceText, initialValue, -1) <> 0 Then _
-            NormalizeGenericModuleStaticInitializerValue(initialValue)
+               translation, sourceText, initialValue, -1) <> 0 Then
+            NormalizeGenericStaticInitializerValue(initialValue)
             Return -1
+        End If
         If TranslateGenericHeaderIntegerExpression( _
             translation, sourceText, initialValue, 0, -1) <> 0 Then
-            NormalizeGenericModuleStaticInitializerValue(initialValue)
+            NormalizeGenericStaticInitializerValue(initialValue)
             Return -1
+        End If
+        If InStr(sourceText, "'") <> 0 Then
+            Dim evaluatedCharacterExpression As Long
+            If EvaluateGenericEnumIntegerValue( _
+                translation, sourceText, evaluatedCharacterExpression) <> 0 Then
+                ' Character lookup tables are constant C expressions. When
+                ' the expression renderer cannot lower the full ternary chain,
+                ' evaluate its bounded integer result without retaining C syntax.
+                initialValue = Trim(Str(evaluatedCharacterExpression))
+                Return -1
+            End If
         End If
     End If
     If TranslateGenericHeaderMacroExpression( _
         translation, sourceText, initialValue) <> 0 Then
-        NormalizeGenericModuleStaticInitializerValue(initialValue)
+        NormalizeGenericStaticInitializerValue(initialValue)
         Return -1
     End If
     Return 0
@@ -1365,6 +2052,22 @@ Private Function SplitGenericStaticInitializerList( _
         bodyText = RTrim(Left(bodyText, Len(bodyText) - 1))
     If bodyText = "" Then Return -1
     Return SplitSimpleCList(bodyText, values(), valueCount)
+End Function
+
+Private Function GenericHeaderStaticByteArrayElementType( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal freeBasicType As String _
+) As Long
+    Dim storageType As String = GenericHeaderTypeAliasStorageTypeInHeader( _
+        translation.genericC.header, freeBasicType, 0)
+    If storageType <> "" Then freeBasicType = storageType
+    If Left(freeBasicType, 6) = "Const " Then _
+        freeBasicType = Mid(freeBasicType, 7)
+    Select Case LCase(freeBasicType)
+    Case "byte", "ubyte", "c2fb_c_char", "c2fb_c_uchar"
+        Return -1
+    End Select
+    Return 0
 End Function
 
 Private Function UnwrapGenericStaticScalarInitializer( _
@@ -1433,12 +2136,16 @@ End Function
 Private Function TranslateGenericRecordModuleStaticInitializer( _
     ByRef translation As C2fbTranslationContext, _
     ByVal sourceText As String, ByVal freeBasicType As String, _
-    ByRef initialValue As String _
+    ByRef initialValue As String, ByVal selfSourceName As String _
 ) As Long
     initialValue = ""
     Dim recordBinding As C2fbRecordBindingModel
     Dim bindingResult As Long = GenericRecordBindingForStaticInitializer( _
         translation, freeBasicType, recordBinding)
+    If InStr(LCase(freeBasicType), "numname") <> 0 Then _
+        Print "sig2str initializer binding: "; freeBasicType; _
+            " plans "; translation.genericC.header.recordPlanCount; _
+            " items "; recordBinding.itemCount
     If bindingResult = 0 OrElse recordBinding.itemCount <= 0 Then Return 0
 
     Dim items() As String
@@ -1462,6 +2169,11 @@ Private Function TranslateGenericRecordModuleStaticInitializer( _
                 CInt(InStr(.fieldType, " Ptr") <> 0 OrElse _
                      isCallbackField <> 0) * -1
             Dim fieldValueCount As Long = .arrayCount
+            If InStr(LCase(freeBasicType), "numname") <> 0 Then _
+                Print "sig2str field "; fieldIndex; " type "; .fieldType; _
+                    " count "; .arrayCount; " bounds "; .arrayBounds; _
+                    " item "; initializerIndex; " text "; _
+                    IIf(initializerIndex < itemCount, items(initializerIndex), "")
             If fieldValueCount = 0 Then
                 If .arrayBounds <> "" Then Return 0
                 fieldValueCount = 1
@@ -1473,7 +2185,35 @@ Private Function TranslateGenericRecordModuleStaticInitializer( _
             If fieldValueCount > MAX_FUNCTIONS Then Return 0
 
             Dim fieldInitialValue As String
-            If .arrayCount > 0 Then
+            Dim initializedCharacterArray As Long = 0
+            If .arrayCount > 0 AndAlso _
+               GenericHeaderStaticByteArrayElementType( _
+                   translation, .fieldType) <> 0 AndAlso _
+               initializerIndex < itemCount Then
+                Dim characterInitializer As String = _
+                    Trim(items(initializerIndex))
+                If Left(characterInitializer, 1) = "{" Then
+                    Dim characterValues() As String
+                    Dim characterValueCount As Long
+                    If SplitGenericStaticInitializerList( _
+                        characterInitializer, characterValues(), _
+                        characterValueCount) <> 0 AndAlso _
+                       characterValueCount = 1 Then
+                        characterInitializer = Trim(characterValues(0))
+                    End If
+                End If
+                If Left(characterInitializer, 1) = Chr(34) Then
+                    Dim characterArrayCount As Long = fieldValueCount
+                    If TranslateGenericModuleStaticInitializer( _
+                        translation, characterInitializer, .fieldType, -1, _
+                        0, 0, -1, 0, 0, characterArrayCount, _
+                        fieldInitialValue, selfSourceName) = 0 OrElse _
+                       characterArrayCount <> fieldValueCount Then Return 0
+                    initializerIndex += 1
+                    initializedCharacterArray = -1
+                End If
+            End If
+            If initializedCharacterArray = 0 AndAlso .arrayCount > 0 Then
                 Dim arrayValues() As String
                 Dim arrayValueCount As Long = 0
                 Dim explicitArrayList As Long = 0
@@ -1509,14 +2249,16 @@ Private Function TranslateGenericRecordModuleStaticInitializer( _
                     If TranslateGenericModuleStaticInitializer( _
                             translation, scalarValue, .fieldType, 0, _
                             isPointerField, 0, 0, 0, 0, _
-                            scalarArrayCount, translatedValue) = 0 Then Return 0
+                            scalarArrayCount, translatedValue, _
+                            selfSourceName) = 0 OrElse _
+                       translatedValue = "" Then Return 0
                     End If
                     If translatedArrayValues <> "" Then _
                         translatedArrayValues &= ", "
                     translatedArrayValues &= translatedValue
                 Next
                 fieldInitialValue = "{" & translatedArrayValues & "}"
-            Else
+            ElseIf initializedCharacterArray = 0 Then
                 Dim sourceValue As String = "0"
                 If initializerIndex < itemCount Then
                     sourceValue = items(initializerIndex)
@@ -1527,17 +2269,22 @@ Private Function TranslateGenericRecordModuleStaticInitializer( _
                     sourceValue, scalarSourceValue, 0) = 0 Then Return 0
                 Dim translatedValue As String
                 If isCallbackField <> 0 Then
-                    If GenericNullPointerConstantText(scalarSourceValue) = 0 Then _
+                    If GenericNullPointerConstantText(scalarSourceValue) <> 0 Then
+                        translatedValue = "0"
+                    ElseIf TranslateGenericModuleStaticAddressInitializer( _
+                        translation, scalarSourceValue, -1, .fieldType, _
+                        translatedValue, selfSourceName) = 0 Then
                         Return 0
-                    translatedValue = "0"
+                    End If
                 Else
                     Dim scalarArrayCount As Long = 0
                     Dim fieldResult As Long = _
                         TranslateGenericModuleStaticInitializer( _
                             translation, scalarSourceValue, .fieldType, 0, _
                             isPointerField, 0, 0, 0, 0, _
-                            scalarArrayCount, translatedValue)
-                    If fieldResult = 0 Then Return 0
+                            scalarArrayCount, translatedValue, _
+                            selfSourceName)
+                    If fieldResult = 0 OrElse translatedValue = "" Then Return 0
                 End If
                 fieldInitialValue = translatedValue
             End If
@@ -1942,6 +2689,15 @@ Private Sub EmitGenericExternalObjectTokensCore( _
     If baseTokenCount = 0 Then Exit Sub
     commonType = GenericTokensToText(baseTokens(), 0, baseTokenCount - 1)
 
+    Dim hasAtomicTypeWrapper As Long = 0
+    For tokenIndex As Long = 0 To baseTokenCount - 2
+        If baseTokens(tokenIndex) = "_Atomic" AndAlso _
+           baseTokens(tokenIndex + 1) = "(" Then
+            hasAtomicTypeWrapper = -1
+            Exit For
+        End If
+    Next
+
     If callbackObject = 0 AndAlso _
        (bindingOrder = "" OrElse arrayDimensions > 0) Then
         Dim functionTypeAliasIndex As Long = -1
@@ -1956,9 +2712,10 @@ Private Sub EmitGenericExternalObjectTokensCore( _
             End If
         Next
         If functionTypeAliasIndex >= 0 Then
-            If arrayDimensions > 0 Then
+            If arrayDimensions > 0 OrElse hasAtomicTypeWrapper <> 0 Then
                 ' A callback typedef hides the function pointer operator from
-                ' an array object declarator, but its elements remain pointers.
+                ' an array object declarator or _Atomic(type-name), but its
+                ' storage remains a procedure pointer rather than a procedure.
                 freeBasicType = translation.genericC.header.headerTypeAliases( _
                     functionTypeAliasIndex).freeBasicName
                 If freeBasicType = "" Then
@@ -1992,6 +2749,7 @@ Private Sub EmitGenericExternalObjectTokensCore( _
 
     Dim arrayCount As Long = 0
     Dim arrayBounds As String
+    Dim firstArrayDimensionCount As Long = 0
     Dim unsizedArray As Long = 0
     Dim arraySizeHint As Long = 0
     Dim unsizedStringType As String
@@ -2105,7 +2863,6 @@ Private Sub EmitGenericExternalObjectTokensCore( _
     ElseIf arrayDimensions > 0 AndAlso Left(bindingOrder, 1) = "A" Then
         Dim identifierPosition As Long = _
             GenericLastIdentifierPosition(declaration, sourceName)
-        Dim firstArrayDimensionCount As Long
         Dim unsizedArrayBoundHint As Long = 0
         If arrayDimensions > 1 AndAlso hasStaticStorage = 0 AndAlso _
            initializerToken < 0 Then
@@ -2274,6 +3031,10 @@ Private Sub EmitGenericExternalObjectTokensCore( _
         arrayDimensions = 1 AndAlso pointerDepth = 0 AndAlso _
         IsGenericCharacterArrayType( _
             translation, commonType, freeBasicType, stringOverrideMode) <> 0) * -1
+    Dim isCharacterMatrix As Long = CInt( _
+        arrayDimensions = 2 AndAlso pointerDepth = 0 AndAlso _
+        IsGenericCharacterArrayType( _
+            translation, commonType, freeBasicType, stringOverrideMode) <> 0) * -1
 
     Dim constAggregateStorageType As String
     Dim isConstAggregateAccessor As Long = 0
@@ -2302,11 +3063,35 @@ Private Sub EmitGenericExternalObjectTokensCore( _
         Dim initializerType As String = freeBasicType
         If isConstAggregateAccessor <> 0 Then _
             initializerType = constAggregateStorageType
-        If TranslateGenericModuleStaticInitializer( _
-            translation, sourceInitializerText, initializerType, _
-            isArrayObject, isPointerObject, callbackObject, _
-            isCharacterArray, unsizedArray, _
-            CInt(stringOverrideMode > 0) * -1, arrayCount, initialValue) = 0 Then
+        Dim initializerTranslated As Long = 0
+        If isCharacterMatrix <> 0 AndAlso _
+           InStr(sourceInitializerText, Chr(34)) <> 0 AndAlso _
+           firstArrayDimensionCount > 0 AndAlso _
+           arrayCount > 0 AndAlso _
+           arrayCount Mod firstArrayDimensionCount = 0 Then
+            Dim characterRowWidth As Long = _
+                arrayCount \ firstArrayDimensionCount
+            initializerTranslated = TranslateGenericCharacterMatrixInitializer( _
+                translation, sourceInitializerText, firstArrayDimensionCount, _
+                characterRowWidth, initialValue)
+        Else
+            initializerTranslated = TranslateGenericModuleStaticInitializer( _
+                translation, sourceInitializerText, initializerType, _
+                isArrayObject, isPointerObject, callbackObject, _
+                isCharacterArray, unsizedArray, _
+                CInt(stringOverrideMode > 0) * -1, arrayCount, initialValue, _
+                sourceName)
+        End If
+        If initializerTranslated = 0 Then
+            EmitC2fbSkipped(translation, outputFile, conversionSummary, _
+                "unsupported module-static initializer", declaration)
+            Exit Sub
+        End If
+        If initialValue = "" AndAlso _
+           Trim(sourceInitializerText) <> "{0}" Then
+            ' An empty FreeBASIC initializer means zeroed storage. Only C's
+            ' canonical {0} initializer may use that without an ABI opt-in.
+            ' Never silently discard a nonzero aggregate field here.
             EmitC2fbSkipped(translation, outputFile, conversionSummary, _
                 "unsupported module-static initializer", declaration)
             Exit Sub
@@ -2377,6 +3162,11 @@ Private Sub EmitGenericExternalObjectTokensCore( _
             storedName &= "_"
         Wend
     End If
+    Dim selfAddressName As String = emittedName
+    If unsizedArray <> 0 OrElse isConstAggregateAccessor <> 0 Then _
+        selfAddressName = storedName
+    initialValue = ResolveGenericStaticSelfAddressPlaceholder( _
+        initialValue, selfAddressName)
     If nameCount >= MAX_GENERIC_HEADER_OUTPUT_NAMES Then _
         ReportError("generic header exceeds the configured symbol limit")
     Dim addedOutputNames As Long = 1

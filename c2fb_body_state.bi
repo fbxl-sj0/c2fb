@@ -30,6 +30,8 @@ Private Type SimpleLocalVariable
     name As String
     typeName As String
     isConst As Long
+    pointerCount As Long
+    volatileMask As Long
     sizeofBytes As Long
     hasKnownSize As Long
     ' Retain local enumerator values for later C integer-constant expressions.
@@ -41,6 +43,8 @@ Private Type SimpleControlFrame
     breakLabel As String
     continueLabel As String
     hasBreak As Long
+    hasGotoExit As Long
+    pendingGotoLabels As String
     isSwitch As Long
     nestedCaseBlockDepth As Long
 End Type
@@ -50,11 +54,21 @@ Private Type SimpleBodyLabel
     fbName As String
     isDefined As Long
     isUsed As Long
+    ' Unique control frames that lexically enclose this C label.
+    scopeFrames As String
 End Type
 
-Private Type SimpleBodyLocalRecordTag
+Private Type SimpleBodyLocalTypeName
     sourceName As String
     freeBasicType As String
+    ' Keep C spelling for normal declaration lowering and ABI type maps.
+    sourceTypeText As String
+End Type
+
+Private Type SimpleBodyVolatileLocal
+    aliasName As String
+    pointerCount As Long
+    volatileMask As Long
 End Type
 
 Private Type SimpleBodyContext
@@ -62,8 +76,10 @@ Private Type SimpleBodyContext
     failureCode As String
     failureMessage As String
     declarations As String
-    generatedAggregateInitializerHelpers As String
+    ' Helpers emitted beside the C procedure that needs them.
+    generatedBodyHelpers As String
     localSerial As Long
+    alignofProbeSerial As Long
     temporarySerial As Long
     allocaHeadName As String
     allocaNextName As String
@@ -72,15 +88,48 @@ Private Type SimpleBodyContext
     scopeDepth As Long
     scopeSymbols(0 To MAX_BODY_NESTING - 1) As Long
     scopeLocals(0 To MAX_BODY_NESTING - 1) As Long
-    scopeRecordTags(0 To MAX_BODY_NESTING - 1) As Long
-    localRecordTags(0 To MAX_SIMPLE_VARIABLES - 1) As SimpleBodyLocalRecordTag
-    localRecordTagCount As Long
+    scopeLocalTypes(0 To MAX_BODY_NESTING - 1) As Long
+    localTypeNames(0 To MAX_SIMPLE_VARIABLES - 1) As SimpleBodyLocalTypeName
+    localTypeNameCount As Long
+    volatileLocals(0 To MAX_SIMPLE_VARIABLES - 1) As SimpleBodyVolatileLocal
+    volatileLocalCount As Long
     frameCount As Long
     frames(0 To MAX_BODY_NESTING - 1) As SimpleControlFrame
     labelCount As Long
     branchJump As Long
     labels(0 To MAX_BODY_LABELS - 1) As SimpleBodyLabel
 End Type
+
+Private Sub RegisterSimpleBodyVolatileLocal( _
+    ByRef context As SimpleBodyContext, ByVal aliasName As String, _
+    ByVal pointerCount As Long, ByVal volatileMask As Long _
+)
+    If aliasName = "" OrElse volatileMask = 0 OrElse _
+       context.volatileLocalCount >= MAX_SIMPLE_VARIABLES Then Exit Sub
+    With context.volatileLocals(context.volatileLocalCount)
+        .aliasName = aliasName
+        .pointerCount = pointerCount
+        .volatileMask = volatileMask
+    End With
+    context.volatileLocalCount += 1
+End Sub
+
+Private Function LookupSimpleBodyVolatileLocal( _
+    ByRef context As SimpleBodyContext, ByVal aliasName As String, _
+    ByRef pointerCount As Long, ByRef volatileMask As Long _
+) As Long
+    pointerCount = 0
+    volatileMask = 0
+    For localIndex As Long = context.volatileLocalCount - 1 To 0 Step -1
+        With context.volatileLocals(localIndex)
+            If .aliasName <> aliasName Then Continue For
+            pointerCount = .pointerCount
+            volatileMask = .volatileMask
+            Return -1
+        End With
+    Next
+    Return 0
+End Function
 
 Declare Function TranslateSimpleRecordInitializer( _
     ByRef translation As C2fbTranslationContext, _
@@ -93,31 +142,43 @@ Declare Function TranslateSimpleRecordInitializer( _
     ByVal requireConstant As Long = 0 _
 ) As Long
 
-Private Function SimpleBodyLocalRecordType( _
+Private Function SimpleBodyLocalType( _
     ByRef context As SimpleBodyContext, ByVal sourceName As String _
 ) As String
-    For tagIndex As Long = context.localRecordTagCount - 1 To 0 Step -1
-        If context.localRecordTags(tagIndex).sourceName = sourceName Then _
-            Return context.localRecordTags(tagIndex).freeBasicType
+    For typeIndex As Long = context.localTypeNameCount - 1 To 0 Step -1
+        If context.localTypeNames(typeIndex).sourceName = sourceName Then _
+            Return context.localTypeNames(typeIndex).freeBasicType
     Next
     Return ""
 End Function
 
-Private Function RegisterSimpleBodyLocalRecordTag( _
+Private Function SimpleBodyLocalCType( _
+    ByRef context As SimpleBodyContext, ByVal sourceName As String _
+) As String
+    For typeIndex As Long = context.localTypeNameCount - 1 To 0 Step -1
+        If context.localTypeNames(typeIndex).sourceName = sourceName Then _
+            Return context.localTypeNames(typeIndex).sourceTypeText
+    Next
+    Return ""
+End Function
+
+Private Function RegisterSimpleBodyLocalType( _
     ByRef context As SimpleBodyContext, _
-    ByVal sourceName As String, ByVal freeBasicType As String _
+    ByVal sourceName As String, ByVal freeBasicType As String, _
+    ByVal sourceTypeText As String = "" _
 ) As Long
     If sourceName = "" OrElse freeBasicType = "" Then Return 0
     Dim scopeStart As Long = 0
     If context.scopeDepth > 0 Then _
-        scopeStart = context.scopeRecordTags(context.scopeDepth - 1)
-    For tagIndex As Long = scopeStart To context.localRecordTagCount - 1
-        If context.localRecordTags(tagIndex).sourceName = sourceName Then Return 0
+        scopeStart = context.scopeLocalTypes(context.scopeDepth - 1)
+    For typeIndex As Long = scopeStart To context.localTypeNameCount - 1
+        If context.localTypeNames(typeIndex).sourceName = sourceName Then Return 0
     Next
-    If context.localRecordTagCount >= MAX_SIMPLE_VARIABLES Then Return 0
-    context.localRecordTags(context.localRecordTagCount).sourceName = sourceName
-    context.localRecordTags(context.localRecordTagCount).freeBasicType = freeBasicType
-    context.localRecordTagCount += 1
+    If context.localTypeNameCount >= MAX_SIMPLE_VARIABLES Then Return 0
+    context.localTypeNames(context.localTypeNameCount).sourceName = sourceName
+    context.localTypeNames(context.localTypeNameCount).freeBasicType = freeBasicType
+    context.localTypeNames(context.localTypeNameCount).sourceTypeText = sourceTypeText
+    context.localTypeNameCount += 1
     Return -1
 End Function
 
@@ -147,7 +208,7 @@ Private Function PushSimpleBodyScope( _
     If context.scopeDepth >= MAX_BODY_NESTING Then Return 0
     context.scopeSymbols(context.scopeDepth) = symbolCount
     context.scopeLocals(context.scopeDepth) = localCount
-    context.scopeRecordTags(context.scopeDepth) = context.localRecordTagCount
+    context.scopeLocalTypes(context.scopeDepth) = context.localTypeNameCount
     context.scopeDepth += 1
     Return -1
 End Function
@@ -158,8 +219,8 @@ Private Sub PopSimpleBodyScope( _
     context.scopeDepth -= 1
     symbolCount = context.scopeSymbols(context.scopeDepth)
     localCount = context.scopeLocals(context.scopeDepth)
-    context.localRecordTagCount = _
-        context.scopeRecordTags(context.scopeDepth)
+    context.localTypeNameCount = _
+        context.scopeLocalTypes(context.scopeDepth)
 End Sub
 
 Private Function PushSimpleControlFrame( _
@@ -171,6 +232,8 @@ Private Function PushSimpleControlFrame( _
         .breakLabel = breakLabel
         .continueLabel = continueLabel
         .hasBreak = 0
+        .hasGotoExit = 0
+        .pendingGotoLabels = ""
         .isSwitch = isSwitch
         .nestedCaseBlockDepth = 0
     End With
@@ -213,11 +276,38 @@ Private Function SimpleSourceLabel( _
     If isDefinition <> 0 Then
         If context.labels(index).isDefined <> 0 Then Return ""
         context.labels(index).isDefined = -1
+        context.labels(index).scopeFrames = ""
+        Dim pendingLabel As String = "|" & sourceName & "|"
+        For frameIndex As Long = 0 To context.frameCount - 1
+            With context.frames(frameIndex)
+                context.labels(index).scopeFrames &= "|" & .breakLabel & "|"
+                Dim pendingPosition As Long = InStr( _
+                    .pendingGotoLabels, pendingLabel)
+                While pendingPosition > 0
+                    .pendingGotoLabels = _
+                        Left(.pendingGotoLabels, pendingPosition - 1) & _
+                        Mid(.pendingGotoLabels, _
+                            pendingPosition + Len(pendingLabel))
+                    pendingPosition = InStr( _
+                        .pendingGotoLabels, pendingLabel)
+                Wend
+            End With
+        Next
     Else
         context.labels(index).isUsed = -1
-        For i As Long = 0 To context.frameCount - 1
-            context.frames(i).hasBreak = -1
-        Next
+        If context.labels(index).isDefined <> 0 Then
+            For frameIndex As Long = 0 To context.frameCount - 1
+                If InStr( _
+                    context.labels(index).scopeFrames, _
+                    "|" & context.frames(frameIndex).breakLabel & "|") = 0 Then _
+                    context.frames(frameIndex).hasGotoExit = -1
+            Next
+        Else
+            For frameIndex As Long = 0 To context.frameCount - 1
+                context.frames(frameIndex).pendingGotoLabels &= _
+                    "|" & sourceName & "|"
+            Next
+        End If
     End If
     Return context.labels(index).fbName
 End Function

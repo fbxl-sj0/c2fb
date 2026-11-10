@@ -104,6 +104,77 @@ Private Function GenericTypeOverrideIsTypedefHintInPolicy( _
     Return 0
 End Function
 
+Private Function GenericTypeOverrideAlignmentInPolicy( _
+    ByRef policy As C2fbGenericCPolicyModel, ByVal sourceName As String _
+) As Long
+    For overrideIndex As Long = 0 To policy.typeOverrideCount - 1
+        If policy.typeOverrides(overrideIndex).sourceName = sourceName Then _
+            Return policy.typeOverrides(overrideIndex).alignmentValue
+    Next
+    Return 0
+End Function
+
+Private Function GenericTypeOverrideAlignmentByFreeBasicTypeInPolicy( _
+    ByRef policy As C2fbGenericCPolicyModel, ByVal freeBasicType As String _
+) As Long
+    For overrideIndex As Long = 0 To policy.typeOverrideCount - 1
+        If LCase(policy.typeOverrides(overrideIndex).freeBasicType) = _
+           LCase(freeBasicType) AndAlso _
+           policy.typeOverrides(overrideIndex).alignmentValue > 0 Then _
+            Return policy.typeOverrides(overrideIndex).alignmentValue
+    Next
+    Return 0
+End Function
+
+Private Sub ParseGenericTypeAlignmentArgumentInPolicy( _
+    ByRef policy As C2fbGenericCPolicyModel, ByVal alignmentText As String _
+)
+    Dim equalsPosition As Long = InStr(alignmentText, "=")
+    If equalsPosition <= 1 OrElse equalsPosition >= Len(alignmentText) Then _
+        ReportError("type alignment must have the form CType=Bytes")
+
+    Dim sourceName As String = Trim(Left(alignmentText, equalsPosition - 1))
+    Dim valueText As String = Trim(Mid(alignmentText, equalsPosition + 1))
+    Dim alignmentValue As Long = 0
+    If sourceName = "" OrElse IsIdentifierStart(Asc(sourceName, 1)) = 0 OrElse _
+       valueText = "" Then _
+        ReportError("type alignment must have the form CType=Bytes")
+    For position As Long = 2 To Len(sourceName)
+        If IsIdentifierPart(Asc(sourceName, position)) = 0 Then _
+            ReportError("type alignment must name one C type")
+    Next
+    For position As Long = 1 To Len(valueText)
+        Dim digit As Long = Asc(valueText, position) - Asc("0")
+        If digit < 0 OrElse digit > 9 Then _
+            ReportError("type alignment must be a power of two from 1 through 16")
+        alignmentValue = alignmentValue * 10 + digit
+        If alignmentValue > 16 Then _
+            ReportError("type alignment must be a power of two from 1 through 16")
+    Next
+    Select Case alignmentValue
+    Case 1, 2, 4, 8, 16
+    Case Else
+        ReportError("type alignment must be a power of two from 1 through 16")
+    End Select
+
+    For overrideIndex As Long = 0 To policy.typeOverrideCount - 1
+        If policy.typeOverrides(overrideIndex).sourceName = sourceName Then
+            For otherIndex As Long = 0 To policy.typeOverrideCount - 1
+                If otherIndex = overrideIndex OrElse _
+                   LCase(policy.typeOverrides(otherIndex).freeBasicType) <> _
+                       LCase(policy.typeOverrides(overrideIndex).freeBasicType) OrElse _
+                   policy.typeOverrides(otherIndex).alignmentValue = 0 OrElse _
+                   policy.typeOverrides(otherIndex).alignmentValue = alignmentValue Then _
+                    Continue For
+                ReportError("mapped FreeBASIC type has conflicting ABI alignments")
+            Next
+            policy.typeOverrides(overrideIndex).alignmentValue = alignmentValue
+            Exit Sub
+        End If
+    Next
+    ReportError("--type-alignment requires a preceding --type-map for " & sourceName)
+End Sub
+
 Private Sub AddGenericTypedefHintInPolicy( _
     ByRef policy As C2fbGenericCPolicyModel, ByVal sourceName As String _
 )
@@ -528,6 +599,26 @@ Private Function GenericStaticObjectReuseInPolicy( _
     Return ""
 End Function
 
+Private Function GenericStaticObjectLayoutInPolicy( _
+    ByRef policy As C2fbGenericCPolicyModel, ByVal sourceName As String, _
+    ByRef freeBasicType As String, ByRef arrayCount As Long _
+) As Long
+    freeBasicType = ""
+    arrayCount = 0
+    For renameIndex As Long = 0 To policy.symbolRenameCount - 1
+        With policy.symbolRenames(renameIndex)
+            If .sourceName = sourceName AndAlso _
+               .renameNamespace = C2FB_SYMBOL_RENAME_STATIC_OBJECT_REUSE Then
+                .matched = -1
+                freeBasicType = .reusedStaticFreeBasicType
+                arrayCount = .reusedStaticArrayCount
+                Return CInt(freeBasicType <> "" AndAlso arrayCount > 0) * -1
+            End If
+        End With
+    Next
+    Return 0
+End Function
+
 Private Function GenericTypeRenameInPolicy( _
     ByRef policy As C2fbGenericCPolicyModel, ByVal sourceName As String, _
     ByVal renameNamespace As C2fbSymbolRenameNamespace _
@@ -643,6 +734,9 @@ Private Function C2fbFreeBasicFieldIdentifierNeedsEscape( _
     ByVal identifier As String _
 ) As Long
     Select Case LCase(identifier)
+    ' RGB is a function name, so FBC reads an array field as a call.
+    Case "rgb"
+        Return -1
     Case "and", "or", "andalso", "orelse", "xor", "eqv", "imp", "not", _
          "mod", "shl", "shr", "new", "delete", "rem", "dim", "static", _
          "as", "declare", "const", "enum", "public", "private", _
@@ -2415,6 +2509,52 @@ Private Sub ParseGenericSymbolRenameArgumentInPolicy( _
     AddGenericSymbolRenameInPolicy( _
         policy, Left(renameText, equalsPosition - 1), _
         Mid(renameText, equalsPosition + 1), renameNamespace)
+End Sub
+
+Private Sub ParseGenericStaticObjectLayoutArgumentInPolicy( _
+    ByRef policy As C2fbGenericCPolicyModel, ByVal layoutText As String _
+)
+    Dim equalsPosition As Long = InStr(layoutText, "=")
+    Dim commaPosition As Long = InStrRev(layoutText, ",")
+    If equalsPosition <= 1 OrElse commaPosition <= equalsPosition + 1 OrElse _
+       commaPosition >= Len(layoutText) Then _
+        ReportError("static-object layout must have the form CName=FbType,Count")
+
+    Dim sourceName As String = Trim(Left(layoutText, equalsPosition - 1))
+    Dim freeBasicType As String = Trim(Mid( _
+        layoutText, equalsPosition + 1, commaPosition - equalsPosition - 1))
+    Dim countText As String = Trim(Mid(layoutText, commaPosition + 1))
+    If IsIdentifierToken(sourceName) = 0 OrElse freeBasicType = "" OrElse _
+       countText = "" Then _
+        ReportError("static-object layout must have the form CName=FbType,Count")
+
+    Dim arrayCount As Long = 0
+    For position As Long = 1 To Len(countText)
+        Dim digit As Long = Asc(countText, position) - Asc("0")
+        If digit < 0 OrElse digit > 9 OrElse _
+           arrayCount > (MAX_GENERIC_ARRAY_COUNT - digit) \ 10 Then _
+            ReportError("static-object array count is outside the supported range")
+        arrayCount = arrayCount * 10 + digit
+    Next
+    If arrayCount <= 0 Then _
+        ReportError("static-object array count must be positive")
+
+    For renameIndex As Long = 0 To policy.symbolRenameCount - 1
+        With policy.symbolRenames(renameIndex)
+            If .sourceName <> sourceName OrElse _
+               .renameNamespace <> C2FB_SYMBOL_RENAME_STATIC_OBJECT_REUSE Then _
+                Continue For
+            If (.reusedStaticFreeBasicType <> "" AndAlso _
+                .reusedStaticFreeBasicType <> freeBasicType) OrElse _
+               (.reusedStaticArrayCount <> 0 AndAlso _
+                .reusedStaticArrayCount <> arrayCount) Then _
+                ReportError("conflicting static-object layout for " & sourceName)
+            .reusedStaticFreeBasicType = freeBasicType
+            .reusedStaticArrayCount = arrayCount
+            Exit Sub
+        End With
+    Next
+    ReportError("static-object layout has no reuse binding for " & sourceName)
 End Sub
 
 Private Function GenericFreeBasicTypeNameInPolicy( _

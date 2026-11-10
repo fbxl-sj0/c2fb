@@ -5,7 +5,8 @@ Purpose: Convert C translation units using their compilation database settings.
 Responsibilities: Read compile_commands.json, retain preprocessing flags, and
 run C2FB once for each distinct C compiler invocation. Optionally generate and
 include a private type context for each translation unit, with bounded parallel
-workers and staged publication.
+workers and staged publication. Apply source-patterned header and body options
+without changing unrelated translation units.
 This file intentionally does NOT contain: C parsing or FreeBASIC translation.
 """
 
@@ -13,6 +14,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass, replace
+import fnmatch
 import hashlib
 import json
 import os
@@ -112,6 +114,15 @@ class PreparedCompileCommandModel:
     command: CompileCommandModel
     signature: str
     output_name: str
+    body_compiler_options: Tuple[str, ...] = ()
+    source_c2fb_options: Tuple[str, ...] = ()
+    source_body_options: Tuple[str, ...] = ()
+    source_header_options: Tuple[str, ...] = ()
+    source_header_compiler_options: Tuple[str, ...] = ()
+    fb_source_directory: Optional[str] = None
+    fb_source_recursive: bool = False
+    fb_source_include_closure: bool = False
+    fb_source_patterns: Tuple[str, ...] = ()
 
 
 def require_text(value, label):
@@ -286,7 +297,7 @@ def parse_command_entry(entry, index, database_directory) -> Optional[CompileCom
 
 
 def command_signature(entry: CompileCommandModel, c2fb_options,
-                     body_compiler_options=()):
+                     body_compiler_options=(), header_compiler_options=()):
     signature_parts = [
         str(entry.directory),
         str(entry.source_path),
@@ -295,11 +306,107 @@ def command_signature(entry: CompileCommandModel, c2fb_options,
         "--c2fb-options--",
         *c2fb_options,
     ]
+    if header_compiler_options:
+        signature_parts.extend((
+            "--header-compiler-options--", *header_compiler_options
+        ))
     if body_compiler_options:
         signature_parts.extend((
             "--body-compiler-options--", *body_compiler_options
         ))
     return json.dumps(signature_parts, ensure_ascii=True, separators=(",", ":"))
+
+
+def parse_source_body_compiler_options(values):
+    result = []
+    for value in values:
+        value = require_text(value, "source-specific body compiler option")
+        if "\n" in value or "\r" in value:
+            raise ValueError("source-specific body compiler options cannot contain newlines")
+        pattern, separator, compiler_option = value.partition("=")
+        if not separator:
+            raise ValueError(
+                "source-specific body compiler option must use SOURCE_PATTERN=OPTION"
+            )
+        pattern = require_text(pattern.replace("\\", "/"), "source pattern")
+        compiler_option = require_text(compiler_option, "body compiler option")
+        result.append((pattern, compiler_option))
+    return tuple(result)
+
+
+def parse_source_header_compiler_options(values):
+    result = []
+    for value in values:
+        value = require_text(value, "source-specific header compiler option")
+        if "\n" in value or "\r" in value:
+            raise ValueError("source-specific header compiler options cannot contain newlines")
+        pattern, separator, compiler_option = value.partition("=")
+        if not separator:
+            raise ValueError(
+                "source-specific header compiler option must use SOURCE_PATTERN=OPTION"
+            )
+        pattern = require_text(pattern.replace("\\", "/"), "source pattern")
+        compiler_option = require_text(compiler_option, "header compiler option")
+        result.append((pattern, compiler_option))
+    return tuple(result)
+
+
+def parse_source_c2fb_options(values):
+    result = []
+    for value in values:
+        value = require_text(value, "source-specific C2FB option")
+        if "\n" in value or "\r" in value:
+            raise ValueError("source-specific C2FB options cannot contain newlines")
+        pattern, separator, c2fb_option = value.partition("=")
+        if not separator:
+            raise ValueError(
+                "source-specific C2FB option must use SOURCE_PATTERN=OPTION"
+            )
+        pattern = require_text(pattern.replace("\\", "/"), "source pattern")
+        c2fb_option = require_text(c2fb_option, "C2FB option")
+        result.append((pattern, c2fb_option))
+    return tuple(result)
+
+
+def parse_source_header_options(values):
+    result = []
+    for value in values:
+        value = require_text(value, "source-specific header option")
+        if "\n" in value or "\r" in value:
+            raise ValueError("source-specific header options cannot contain newlines")
+        pattern, separator, header_option = value.partition("=")
+        if not separator:
+            raise ValueError(
+                "source-specific header option must use SOURCE_PATTERN=OPTION"
+            )
+        pattern = require_text(pattern.replace("\\", "/"), "source pattern")
+        header_option = require_text(header_option, "C2FB header option")
+        result.append((pattern, header_option))
+    return tuple(result)
+
+
+def source_options_for(source_path, source_options):
+    source_text = Path(source_path).resolve().as_posix()
+    source_name = Path(source_text).name
+    result = []
+    for pattern, option in source_options:
+        pattern = pattern.replace("\\", "/")
+        matches = fnmatch.fnmatchcase(source_text, pattern)
+        if not matches and not pattern.startswith("/"):
+            matches = source_text.endswith("/" + pattern)
+            if not matches:
+                matches = fnmatch.fnmatchcase(source_name, pattern)
+        if matches:
+            result.append(option)
+    return tuple(result)
+
+
+def source_body_compiler_options_for(source_path, source_options):
+    return source_options_for(source_path, source_options)
+
+
+def source_header_compiler_options_for(source_path, source_options):
+    return source_options_for(source_path, source_options)
 
 
 def output_filename(entry: CompileCommandModel, signature):
@@ -446,6 +553,10 @@ def run_compile_database(
     header_options=(),
     jobs=1,
     body_compiler_options=(),
+    source_body_compiler_options=(),
+    source_c2fb_options=(),
+    source_header_options=(),
+    source_header_compiler_options=(),
 ):
     if not isinstance(jobs, int) or jobs < 1 or jobs > MAX_COMPILE_COMMAND_JOBS:
         print(
@@ -482,6 +593,13 @@ def run_compile_database(
             print(f"c2fb compile commands: {error}", file=sys.stderr)
             return 2
     else:
+        if source_header_options or source_header_compiler_options:
+            print(
+                "c2fb compile commands: source-specific header options require "
+                "--source-unit-context",
+                file=sys.stderr,
+            )
+            return 2
         if header_options:
             print(
                 "c2fb compile commands: --header-option requires "
@@ -517,11 +635,55 @@ def run_compile_database(
             if parsed is None:
                 skipped_non_c_count += 1
                 continue
-            signature_options = list(c2fb_options)
+            entry_body_compiler_options = tuple(body_compiler_options) + \
+                source_body_compiler_options_for(
+                    parsed.source_path, source_body_compiler_options)
+            entry_source_c2fb_options = source_options_for(
+                parsed.source_path, source_c2fb_options)
+            entry_source_header_options = source_options_for(
+                parsed.source_path, source_header_options)
+            entry_source_header_compiler_options = \
+                source_header_compiler_options_for(
+                    parsed.source_path, source_header_compiler_options)
             if source_unit_context:
-                signature_options.extend(("--source-unit-context", *header_options))
+                (entry_body_options, entry_fb_source_directory,
+                 entry_fb_source_recursive, entry_fb_source_include_closure,
+                 entry_fb_source_patterns) = split_source_unit_options(
+                    entry_source_c2fb_options)
+                if fb_source_directory is not None and \
+                   entry_fb_source_directory is not None and \
+                   fb_source_directory != entry_fb_source_directory:
+                    raise ValueError(
+                        f"conflicting FreeBASIC source directories for "
+                        f"{parsed.source_path}"
+                    )
+                selected_fb_source_directory = (
+                    entry_fb_source_directory or fb_source_directory
+                )
+                if entry_fb_source_patterns and \
+                   selected_fb_source_directory is None:
+                    raise ValueError(
+                        f"FreeBASIC source patterns for {parsed.source_path} "
+                        "require a source directory"
+                    )
+            else:
+                entry_body_options = entry_source_c2fb_options
+                entry_fb_source_directory = None
+                entry_fb_source_recursive = False
+                entry_fb_source_include_closure = False
+                entry_fb_source_patterns = []
+                selected_fb_source_directory = None
+            signature_options = list(c2fb_options)
+            signature_options.extend(entry_source_c2fb_options)
+            if source_unit_context:
+                signature_options.extend((
+                    "--source-unit-context",
+                    *header_options,
+                    *entry_source_header_options,
+                ))
             signature = command_signature(
-                parsed, signature_options, body_compiler_options)
+                parsed, signature_options, entry_body_compiler_options,
+                entry_source_header_compiler_options)
             if signature in seen_signatures:
                 continue
             seen_signatures.add(signature)
@@ -530,6 +692,24 @@ def run_compile_database(
                     command=parsed,
                     signature=signature,
                     output_name=output_filename(parsed, signature),
+                    body_compiler_options=entry_body_compiler_options,
+                    source_c2fb_options=entry_source_c2fb_options,
+                    source_body_options=tuple(entry_body_options),
+                    source_header_options=entry_source_header_options,
+                    source_header_compiler_options=(
+                        entry_source_header_compiler_options
+                    ),
+                    fb_source_directory=selected_fb_source_directory,
+                    fb_source_recursive=(
+                        fb_source_recursive or entry_fb_source_recursive
+                    ),
+                    fb_source_include_closure=(
+                        fb_source_include_closure or
+                        entry_fb_source_include_closure
+                    ),
+                    fb_source_patterns=tuple(
+                        (*fb_source_patterns, *entry_fb_source_patterns)
+                    ),
                 )
             )
     except ValueError as error:
@@ -586,24 +766,28 @@ def run_compile_database(
                         "--compiler",
                         entry.command.compiler,
                     ]
-                    if fb_source_directory is not None:
+                    if entry.fb_source_directory is not None:
                         command.extend((
                             "--fb-source-directory",
-                            fb_source_directory,
+                            entry.fb_source_directory,
                         ))
-                    if fb_source_recursive:
+                    if entry.fb_source_recursive:
                         command.append("--fb-source-recursive")
-                    if fb_source_include_closure:
+                    if entry.fb_source_include_closure:
                         command.append("--fb-source-include-closure")
-                    for pattern in fb_source_patterns:
+                    for pattern in entry.fb_source_patterns:
                         command.extend(("--fb-source-pattern", pattern))
                     command.extend(
                         "--header-option=" + option
-                        for option in header_options
+                        for option in (*header_options, *entry.source_header_options)
                     )
                     command.extend(
                         "--body-option=" + option
                         for option in body_options
+                    )
+                    command.extend(
+                        "--body-option=" + option
+                        for option in entry.source_body_options
                     )
                     for compiler_option in entry.command.compiler_arguments:
                         command.append(
@@ -613,8 +797,12 @@ def run_compile_database(
                             "--body-compiler-option=" + compiler_option
                         )
                     command.extend(
+                        "--header-compiler-option=" + compiler_option
+                        for compiler_option in entry.source_header_compiler_options
+                    )
+                    command.extend(
                         "--body-compiler-option=" + compiler_option
-                        for compiler_option in body_compiler_options
+                        for compiler_option in entry.body_compiler_options
                     )
                 else:
                     command = [
@@ -623,9 +811,10 @@ def run_compile_database(
                         entry.command.source_argument,
                         str(staged_path),
                         *body_options,
+                        *entry.source_c2fb_options,
                         entry.command.compiler,
                         *entry.command.compiler_arguments,
-                        *body_compiler_options,
+                        *entry.body_compiler_options,
                     ]
                 with tempfile.TemporaryFile(
                     mode="w+t", encoding="utf-8", errors="replace"
@@ -768,6 +957,7 @@ def run_compile_database(
                         "SourceUnitContext",
                         "TypeContextFile",
                         "HeaderOptions",
+                        "HeaderCompilerOptions",
                         "BodyCompilerOptions",
                     )
                 )
@@ -782,11 +972,24 @@ def run_compile_database(
                             str(entry.command.directory),
                             entry.command.compiler,
                             json.dumps(entry.command.compiler_arguments, ensure_ascii=False),
-                            json.dumps(c2fb_options, ensure_ascii=False),
+                            json.dumps(
+                                [*c2fb_options, *entry.source_c2fb_options],
+                                ensure_ascii=False,
+                            ),
                             "1" if source_unit_context else "0",
                             type_context_name,
-                            json.dumps(list(header_options), ensure_ascii=False),
-                            json.dumps(list(body_compiler_options), ensure_ascii=False),
+                            json.dumps(
+                                [*header_options, *entry.source_header_options],
+                                ensure_ascii=False,
+                            ),
+                            json.dumps(
+                                list(entry.source_header_compiler_options),
+                                ensure_ascii=False,
+                            ),
+                            json.dumps(
+                                list(entry.body_compiler_options),
+                                ensure_ascii=False,
+                            ),
                         )
                     )
             staged_outputs.append(
@@ -847,10 +1050,47 @@ def main():
         help="generic-header option for --source-unit-context; repeat as needed",
     )
     parser.add_argument(
+        "--source-header-option",
+        action="append",
+        default=[],
+        metavar="SOURCE_PATTERN=OPTION",
+        help=(
+            "apply a generic-header option only to matching source paths; "
+            "repeat as needed"
+        ),
+    )
+    parser.add_argument(
         "--body-compiler-option",
         action="append",
         default=[],
         help="additional compiler option for C2FB body preprocessing; repeat as needed",
+    )
+    parser.add_argument(
+        "--source-body-compiler-option",
+        action="append",
+        default=[],
+        metavar="SOURCE_PATTERN=OPTION",
+        help=(
+            "apply a compiler option to matching source paths during body "
+            "preprocessing; repeat as needed"
+        ),
+    )
+    parser.add_argument(
+        "--source-header-compiler-option",
+        action="append",
+        default=[],
+        metavar="SOURCE_PATTERN=OPTION",
+        help=(
+            "apply a compiler option only to matching source paths during "
+            "generic-header preprocessing; repeat as needed"
+        ),
+    )
+    parser.add_argument(
+        "--source-c2fb-option",
+        action="append",
+        default=[],
+        metavar="SOURCE_PATTERN=OPTION",
+        help="apply a C2FB option only to matching source paths; repeat as needed",
     )
     arguments = parser.parse_args()
     if arguments.jobs < 1 or arguments.jobs > MAX_COMPILE_COMMAND_JOBS:
@@ -875,6 +1115,18 @@ def main():
             require_text(option, "body compiler option")
             for option in arguments.body_compiler_option
         ]
+        source_body_compiler_options = parse_source_body_compiler_options(
+            arguments.source_body_compiler_option
+        )
+        source_header_compiler_options = parse_source_header_compiler_options(
+            arguments.source_header_compiler_option
+        )
+        source_c2fb_options = parse_source_c2fb_options(
+            arguments.source_c2fb_option
+        )
+        source_header_options = parse_source_header_options(
+            arguments.source_header_option
+        )
     except ValueError as error:
         parser.error(str(error))
     return run_compile_database(
@@ -886,6 +1138,10 @@ def main():
         header_options,
         arguments.jobs,
         body_compiler_options,
+        source_body_compiler_options,
+        source_c2fb_options,
+        source_header_options,
+        source_header_compiler_options,
     )
 
 

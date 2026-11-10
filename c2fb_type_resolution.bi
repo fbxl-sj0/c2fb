@@ -177,7 +177,7 @@ Private Function MapGenericHeaderCType( _
         baseType = "Integer"
     Case "wchar_t"
         baseType = "wchar_t"
-    Case "va_list"
+    Case "va_list", "__gnuc_va_list", "__builtin_va_list"
         baseType = "Cva_List"
     Case "_Bool", "bool"
         baseType = "Byte"
@@ -319,7 +319,7 @@ Private Function MapBodyCType( _
     Case "void"
         If pointerCount = 0 Then Return "void"
         baseType = "Any"
-    Case "va_list"
+    Case "va_list", "__gnuc_va_list", "__builtin_va_list"
         ' FreeBASIC's Cva_List is the storage type used by Cva_Start/Arg/End.
         baseType = "Cva_List"
     Case "sqlite3_callback", "sqlite3_destructor_type", "sqlite3_syscall_ptr"
@@ -396,7 +396,16 @@ Private Function MapBodyCType( _
     Case "size_t"
         baseType = "c2fb_size_t"
     Case "ptrdiff_t"
-        baseType = "Integer"
+        ' ptrdiff_t is ABI-defined; use its mapped C typedef when available.
+        baseType = GenericTypeOverrideInPolicy( _
+            translation.genericC.policy, typeWords)
+        If baseType = "" Then _
+            baseType = LookupCBodyTypeAliasInContext( _
+                translation, typeWords, pointerCount, isConst)
+        If baseType = "" Then _
+            baseType = MappedFbBodyTypeAlias( _
+                translation, catalog, typeWords)
+        If baseType = "" Then baseType = "Integer"
     Case "wchar_t"
         baseType = GenericTypeOverrideInPolicy( _
             translation.genericC.policy, typeWords)
@@ -528,6 +537,7 @@ Private Sub ResolveC2fbTypeModel( _
     resolvedType.freeBasicType = ""
     resolvedType.pointerCount = 0
     resolvedType.isConst = 0
+    resolvedType.volatileMask = 0
     If C2fbTargetProfileIsValid(translation.target.profile) = 0 Then
         resolvedType.status = C2FB_TYPE_RESOLUTION_INVALID_TARGET
         Exit Sub
@@ -572,6 +582,7 @@ Private Sub ResolveC2fbTypeModel( _
         resolvedType.status = C2FB_TYPE_RESOLUTION_UNSUPPORTED_SYNTAX
         Exit Sub
     End If
+    resolvedType.volatileMask = parsedType.volatileMask
     If mappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then
         resolvedType.freeBasicType = MapGenericHeaderCType( _
             translation, parsedType, resolvedType.pointerCount, _
@@ -633,7 +644,8 @@ Private Function IsTypeOrQualifierTokenInContext( _
          "void", "char", "short", "int", "long", "float", "double", "struct", "enum", _
          "bool", "_Bool", "wchar_t", "int8_t", "uint8_t", "int16_t", "uint16_t", _
          "int32_t", "uint32_t", "int64_t", "uint64_t", "intptr_t", "uintptr_t", _
-         "__int8", "__int16", "__int32", "__int64", "size_t", "ptrdiff_t", "va_list", _
+         "__int8", "__int16", "__int32", "__int64", "size_t", "ptrdiff_t", _
+         "va_list", "__gnuc_va_list", "__builtin_va_list", _
          "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", _
          "LogEst", "Bitmask", "sqlite3_int64", "sqlite3_uint64", "sqlite_int64", "sqlite3_filename", _
          "sqlite3_callback", "sqlite3_destructor_type", "sqlite3_syscall_ptr", _

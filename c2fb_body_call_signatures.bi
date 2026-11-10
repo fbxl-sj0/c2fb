@@ -86,6 +86,34 @@ Private Function CBodyBuiltinType(ByVal procedureName As String) As String
     Return ""
 End Function
 
+Private Function CBodyBuiltinStdBitCountKind( _
+    ByVal procedureName As String _
+) As Long
+    Select Case procedureName
+    Case "__builtin_stdc_bit_width": Return 4
+    Case "__builtin_stdc_leading_zeros": Return 1
+    Case "__builtin_stdc_trailing_zeros": Return 2
+    Case "__builtin_clz", "__builtin_clzl", "__builtin_clzll": Return 3
+    Case "__builtin_ctz": Return 8
+    Case "__builtin_ctzl": Return 9
+    Case "__builtin_ctzll": Return 10
+    Case "__builtin_popcount": Return 5
+    Case "__builtin_popcountl": Return 6
+    Case "__builtin_popcountll": Return 7
+    End Select
+    Return 0
+End Function
+
+Private Function CBodyBuiltinStdRotateKind( _
+    ByVal procedureName As String _
+) As Long
+    Select Case procedureName
+    Case "__builtin_stdc_rotate_left": Return 1
+    Case "__builtin_stdc_rotate_right": Return 2
+    End Select
+    Return 0
+End Function
+
 Private Function CBodyBuiltinExpectKind(ByVal procedureName As String) As Long
     Select Case procedureName
     Case "__builtin_expect": Return 1
@@ -98,6 +126,12 @@ Private Function CBodyBuiltinConstantP(ByVal procedureName As String) As Long
     Return CInt(procedureName = "__builtin_constant_p")
 End Function
 
+Private Function CBodyBuiltinCpuSupports( _
+    ByVal procedureName As String _
+) As Long
+    Return CInt(procedureName = "__builtin_cpu_supports")
+End Function
+
 Private Function CBodyBuiltinInfinityType( _
     ByVal procedureName As String _
 ) As String
@@ -108,10 +142,33 @@ Private Function CBodyBuiltinInfinityType( _
     Return ""
 End Function
 
+Private Function CBodyBuiltinNaNType( _
+    ByVal procedureName As String _
+) As String
+    Select Case procedureName
+    Case "__builtin_nan": Return "Double"
+    Case "__builtin_nanf": Return "Single"
+    Case "__builtin_nanl": Return "CLongDouble"
+    End Select
+    Return ""
+End Function
+
 Private Function CBodyFiniteTestBuiltin(ByVal procedureName As String) As Long
     Return CInt( _
         procedureName = "isfinite" OrElse _
         procedureName = "__builtin_isfinite")
+End Function
+
+Private Function CBodyNaNTestBuiltin(ByVal procedureName As String) As Long
+    Return CInt( _
+        procedureName = "isnan" OrElse _
+        procedureName = "__builtin_isnan")
+End Function
+
+Private Function CBodyInfinitySignTestBuiltin( _
+    ByVal procedureName As String _
+) As Long
+    Return CInt(procedureName = "__builtin_isinf_sign")
 End Function
 
 Private Function FbBodyCallSignatureParameterType( _
@@ -146,6 +203,8 @@ Private Function CBodyCallParameterType( _
         If parameterIndex = 0 Then Return CBodyBuiltinType(procedureName)
         Return ""
     End If
+    If CBodyBuiltinStdBitCountKind(procedureName) <> 0 Then Return ""
+    If CBodyBuiltinConstantP(procedureName) <> 0 Then Return ""
     Dim lookupName As String = CBodyBuiltinCallTarget(procedureName)
     If lookupName = "" Then lookupName = procedureName
     Dim sourceType As String = CBodyParameterType( _

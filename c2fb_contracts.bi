@@ -208,9 +208,22 @@ Declare Function CBodyRecordName( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, ByVal fbType As String _
 ) As String
+Private Declare Function RegisterCBodyAnonymousRecord( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef catalog As C2fbProjectCatalog, ByVal recordBody As String, _
+    ByRef generatedRecordName As String, _
+    ByVal recordKind As C2fbRecordKind = C2FB_RECORD_STRUCT, _
+    ByVal generatedNamePrefix As String = "c2fb_local_record_", _
+    ByVal useStaticRecordSerial As Long = 0, _
+    ByVal sourceRecordTag As String = "" _
+) As Long
 Declare Function CBodyRecordSizeIsKnown( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, ByVal sourceName As String _
+) As Long
+Private Declare Function GenericHeaderSimpleRecordSizeInBytes( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal freeBasicType As String _
 ) As Long
 Declare Function CBodyMappedRecordLayoutMatchesActiveC( _
     ByRef translation As C2fbTranslationContext, _
@@ -223,6 +236,12 @@ Declare Function CBodyUsesProcedure( _
 Declare Function NormalizeFbBodyType( _
     ByRef catalog As C2fbProjectCatalog, ByVal typeName As String _
 ) As String
+Private Declare Function SimpleIntegerWidthInBits( _
+    ByRef catalog As C2fbProjectCatalog, ByVal typeName As String _
+) As Long
+Private Declare Function SimpleArithmeticTypeIsUnsigned( _
+    ByRef catalog As C2fbProjectCatalog, ByVal typeName As String _
+) As Long
 Declare Function FbProcedureName(ByVal sourceLine As String) As String
 Declare Function FbProcedureAliasName(ByVal sourceLine As String) As String
 Declare Function FbDeclarationAliasName(ByVal sourceLine As String) As String
@@ -247,7 +266,8 @@ Declare Function TranslateSimpleExpression( _
     ByVal parameterCount As Long, _
     ByVal targetType As String = "", _
     ByVal allowBodyReplacements As Long = -1, _
-    ByVal requireConstant As Long = 0 _
+    ByVal requireConstant As Long = 0, _
+    ByVal targetIsBoolean As Long = 0 _
 ) As Long
 
 ' -------------------------------------------------------------------------

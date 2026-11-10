@@ -209,6 +209,24 @@ Private Function CBodyArrayTypedefParameterTypeInContext( _
             Return elementType & " Ptr"
         End With
     Next
+
+    ' Header typedefs may be inside include guards, so their body aliases can
+    ' be absent even though the generic header pass retained their array type.
+    Dim headerAliasIndex As Long = GenericHeaderTypeAliasIndexInHeader( _
+        translation.genericC.header, typeName, 0)
+    If headerAliasIndex >= 0 Then
+        With translation.genericC.header.headerTypeAliases(headerAliasIndex)
+            If .isArray <> 0 AndAlso .arrayElementType <> "" Then
+                Dim elementType As String = .arrayElementType
+                If isConst <> 0 Then
+                    If InStr(elementType, " Ptr") <> 0 Then Return ""
+                    If Left(elementType, 6) <> "Const " Then _
+                        elementType = "Const " & elementType
+                End If
+                Return elementType & " Ptr"
+            End If
+        End With
+    End If
     Return ""
 End Function
 
@@ -293,6 +311,24 @@ Private Sub SetC2fbParameterConversionResult( _
     result.freeBasicDeclaration = result.argumentName & " As " & freeBasicType
 End Sub
 
+Private Function C2fbCallbackParameterTypeInContext( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef callbackResult As C2fbCallbackTypeResultModel, _
+    ByVal typeMappingKind As C2fbTypeMappingKind _
+) As String
+    Dim callbackType As String = callbackResult.freeBasicType
+    If typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then _
+        Return CBodyCallbackDeclarationInContext(translation, callbackType)
+    ' The procedure alias already represents the innermost C function pointer.
+    ' Keep only the pointer layers wrapped around that function pointer.
+    If callbackResult.pointerDepth < 1 OrElse _
+       callbackResult.pointerDepth > MAX_FREEBASIC_POINTER_LEVELS Then Return ""
+    For pointerIndex As Long = 2 To callbackResult.pointerDepth
+        callbackType &= " Ptr"
+    Next
+    Return callbackType
+End Function
+
 Private Sub ConvertParameterInContext( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -344,17 +380,20 @@ Private Sub ConvertParameterInContext( _
         If tokens(i) = "(" AndAlso i + 2 <= lastToken AndAlso tokens(i + 1) = "*" Then
             If pointerMappingPolicy = C2FB_POINTER_MAPPING_PRESERVE OrElse typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then
                 Dim callbackResult As C2fbCallbackTypeResultModel
+                Dim allowCallbackPointerLayers As Long = 0
+                If typeMappingKind = C2FB_TYPE_MAPPING_BODY Then _
+                    allowCallbackPointerLayers = -1
                 ResolveCBodyCallbackTypeInContext( _
                     translation, catalog, tokens(), firstToken, lastToken, _
-                    callbackResult, 0, typeMappingKind)
+                    callbackResult, 0, typeMappingKind, _
+                    allowCallbackPointerLayers)
                 If callbackResult.status = C2FB_CALLBACK_TYPE_UNSUPPORTED Then Exit Sub
                 If callbackResult.status = C2FB_CALLBACK_TYPE_CONVERTED Then
                     parameterName = callbackResult.callbackName
                     If parameterName = "" Then parameterName = "arg" & Trim(Str(argumentNumber))
-                    Dim callbackType As String = callbackResult.freeBasicType
-                    If typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then _
-                        callbackType = CBodyCallbackDeclarationInContext( _
-                            translation, callbackType)
+                    Dim callbackType As String = _
+                        C2fbCallbackParameterTypeInContext( _
+                            translation, callbackResult, typeMappingKind)
                     If callbackType = "" Then Exit Sub
                     If typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then
                         Dim callbackStringMode As Long = _
@@ -388,16 +427,19 @@ Private Sub ConvertParameterInContext( _
     If pointerMappingPolicy = C2FB_POINTER_MAPPING_PRESERVE OrElse _
        typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then
         Dim callbackResult As C2fbCallbackTypeResultModel
+        Dim allowCallbackPointerLayers As Long = 0
+        If typeMappingKind = C2FB_TYPE_MAPPING_BODY Then _
+            allowCallbackPointerLayers = -1
         ResolveCBodyCallbackTypeInContext( _
             translation, catalog, tokens(), firstToken, lastToken, _
-            callbackResult, 0, typeMappingKind, 0, -1)
+            callbackResult, 0, typeMappingKind, _
+            allowCallbackPointerLayers, -1)
         If callbackResult.status = C2FB_CALLBACK_TYPE_CONVERTED Then
             parameterName = callbackResult.callbackName
             If parameterName = "" Then parameterName = "arg" & Trim(Str(argumentNumber))
-            Dim callbackType As String = callbackResult.freeBasicType
-            If typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then _
-                callbackType = CBodyCallbackDeclarationInContext( _
-                    translation, callbackType)
+            Dim callbackType As String = _
+                C2fbCallbackParameterTypeInContext( _
+                    translation, callbackResult, typeMappingKind)
             If callbackType = "" Then Exit Sub
             If typeMappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then
                 Dim callbackStringMode As Long = _
@@ -539,6 +581,18 @@ Private Sub ConvertParameterInContext( _
         End If
     End If
 
+    If typeMappingKind = C2FB_TYPE_MAPPING_BODY Then
+        ' An unnamed prototype parameter can consist solely of an array typedef.
+        ' C still decays that parameter to a pointer when nameIndex is absent.
+        Dim arrayTypedefType As String = CBodyArrayTypedefParameterTypeInContext( _
+            translation, tokens(), firstToken, typeEnd)
+        If arrayTypedefType <> "" Then
+            SetC2fbParameterConversionResult( _
+                result, argumentNumber, parameterName, arrayTypedefType)
+            Exit Sub
+        End If
+    End If
+
     If typeMappingKind = C2FB_TYPE_MAPPING_BODY AndAlso nameIndex >= firstToken Then
         If arrayIndex > firstToken Then
             Dim directArrayRank As Long = 0
@@ -584,13 +638,6 @@ Private Sub ConvertParameterInContext( _
                     result, argumentNumber, parameterName, pointerArrayType)
                 Exit Sub
             End If
-        End If
-        Dim arrayTypedefType As String = CBodyArrayTypedefParameterTypeInContext( _
-            translation, tokens(), firstToken, typeEnd)
-        If arrayTypedefType <> "" Then
-            SetC2fbParameterConversionResult( _
-                result, argumentNumber, parameterName, arrayTypedefType)
-            Exit Sub
         End If
     End If
 

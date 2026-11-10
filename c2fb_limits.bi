@@ -62,6 +62,8 @@ Private Const MAX_C2FB_DECLARATION_RECORD_FIELDS As Long = _
 ' Header symbols include declarations plus a separate macro name workspace.
 Private Const MAX_C2FB_SYMBOLS As Long = MAX_DECLARATIONS + MAX_FUNCTIONS
 Private Const MAX_GENERIC_HEADER_OUTPUT_NAMES As Long = MAX_C2FB_SYMBOLS
+' One SDK enum can contain more members than a typical C local declaration list.
+Private Const MAX_GENERIC_ENUM_MEMBERS As Long = MAX_GENERIC_HEADER_OUTPUT_NAMES
 Private Const MAX_GENERIC_HEADER_MACROS As Long = MAX_C2FB_SYMBOLS
 ' Occurrence events combine declarations, inline function bodies, and macro definitions.
 Private Const MAX_GENERIC_HEADER_OCCURRENCES As Long = _
@@ -76,10 +78,22 @@ Private Const MAX_SIMPLE_VARIABLES As Long = 512
 ' Small automatic local arrays use fixed storage; larger supported local arrays
 ' use FreeBASIC's managed dynamic-array path.
 Private Const MAX_SIMPLE_ARRAY_COUNT As Long = 65535
+' Bound the synthetic record used to initialize array-first unions. One and
+' two elements cover the configured SNaN bit patterns without expanding every
+' included header's larger byte-storage unions.
+Private Const MAX_C2FB_UNION_ARRAY_INITIALIZER_ELEMENTS As Long = 2
+' Bound the temporary element table used to flatten managed local initializers.
+Private Const MAX_DYNAMIC_ARRAY_INITIALIZER_COUNT As Long = 262144
+' Permit large zero-initialized static I/O buffers without expanding elements.
+Private Const MAX_STATIC_LOCAL_ARRAY_COUNT As Long = 524288
 ' Static C tables need more initializer elements than a body-local declaration.
 Private Const MAX_GENERIC_STATIC_INITIALIZER_VALUES As Long = 65535
 ' Bound decoded C string literals before expanding them into static array values.
 Private Const MAX_C_STRING_LITERAL_BYTES As Long = 65535
+' Bound exact compile-time hexadecimal-float conversion work and output size.
+Private Const MAX_GENERIC_HEX_FLOAT_SIGNIFICAND_DIGITS As Long = 256
+Private Const MAX_GENERIC_HEX_FLOAT_DECIMAL_DIGITS As Long = 4096
+Private Const MAX_GENERIC_HEX_FLOAT_EXPONENT As Long = 8192
 ' FreeBASIC caps each static array dimension at signed 32-bit element count.
 Private Const MAX_GENERIC_ARRAY_COUNT As Long = 2147483647
 Private Const MAX_GENERIC_ARRAY_BOUND_VALUE As LongInt = 2147483647LL

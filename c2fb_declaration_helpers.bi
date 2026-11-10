@@ -35,7 +35,8 @@ Private Function StripCFunctionAttributes(ByVal declaration As String) As String
             Dim token As String = Mid(declaration, tokenStart, position - tokenStart)
             If token = "__extension__" Then
                 normalized &= " "
-            ElseIf token = "__attribute__" OrElse token = "__declspec" Then
+            ElseIf token = "__attribute" OrElse token = "__attribute__" OrElse _
+                   token = "__declspec" Then
                 Dim groupPosition As Long = position
                 While groupPosition <= Len(declaration) AndAlso _
                       IsSpaceByte(Asc(declaration, groupPosition)) <> 0

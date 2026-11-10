@@ -116,6 +116,30 @@ Private Function GenericIntegerMacroCandidate(ByVal rawValue As String) As Long
     rawValue = Trim(normalizedValue)
     If rawValue = "" Then Return 0
     If GenericIntegerMacroCastFloatLiteralCandidate(rawValue) <> 0 Then Return -1
+    Dim numericTokens() As String
+    Dim numericTokenCount As Long
+    If TokenizeCPreprocessorReplacement( _
+        rawValue, numericTokens(), numericTokenCount) = 0 Then Return 0
+    For tokenIndex As Long = 0 To numericTokenCount - 1
+        Dim tokenText As String = numericTokens(tokenIndex)
+        Dim firstByte As Long = Asc(tokenText, 1)
+        If (firstByte >= Asc("0") AndAlso firstByte <= Asc("9")) OrElse _
+           (firstByte = Asc(".") AndAlso Len(tokenText) > 1 AndAlso _
+            Asc(tokenText, 2) >= Asc("0") AndAlso _
+            Asc(tokenText, 2) <= Asc("9")) Then
+            Dim lowerToken As String = LCase(tokenText)
+            Dim lastByte As Long = Asc(tokenText, Len(tokenText))
+            If InStr(tokenText, ".") <> 0 OrElse _
+               (Left(lowerToken, 2) = "0x" AndAlso _
+                InStr(lowerToken, "p") <> 0) OrElse _
+               (Left(lowerToken, 2) <> "0x" AndAlso _
+                (InStr(lowerToken, "e") <> 0 OrElse _
+                 InStr(lowerToken, "p") <> 0 OrElse _
+                 lastByte = Asc("f") OrElse lastByte = Asc("F") OrElse _
+                 lastByte = Asc("d") OrElse lastByte = Asc("D"))) Then _
+                Return 0
+        End If
+    Next
     For position As Long = 1 To Len(rawValue)
         Dim currentByte As Long = Asc(rawValue, position)
         If IsSpaceByte(currentByte) <> 0 OrElse IsIdentifierPart(currentByte) <> 0 Then Continue For
@@ -128,6 +152,16 @@ Private Function GenericIntegerMacroCandidate(ByVal rawValue As String) As Long
         End Select
     Next
     Return -1
+End Function
+
+Private Function GenericMacroExpressionContainsIdentifier( _
+    ByVal sourceExpression As String _
+) As Long
+    For position As Long = 1 To Len(sourceExpression)
+        If IsIdentifierStart(Asc(sourceExpression, position)) <> 0 Then _
+            Return -1
+    Next
+    Return 0
 End Function
 
 Private Function RewriteGenericMacroCharacterConstants( _
@@ -184,6 +218,68 @@ Private Function GenericMacroNumericTokenIsFloating( _
         Return CInt(InStr(lowerToken, "p") <> 0) * -1
     Return CInt(InStr(lowerToken, "e") <> 0 OrElse _
                 InStr(lowerToken, "p") <> 0) * -1
+End Function
+
+Private Function TranslateGenericHexFloatingToken( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceToken As String, ByRef freeBasicToken As String _
+) As Long
+    Dim position As Long = 3
+    If LCase(Left(sourceToken, 2)) <> "0x" Then Return 0
+
+    Dim digitCount As Long = 0
+    While position <= Len(sourceToken) AndAlso _
+          IsHexDigit(Asc(sourceToken, position)) <> 0
+        position += 1
+        digitCount += 1
+    Wend
+    If Mid(sourceToken, position, 1) = "." Then
+        position += 1
+        While position <= Len(sourceToken) AndAlso _
+              IsHexDigit(Asc(sourceToken, position)) <> 0
+            position += 1
+            digitCount += 1
+        Wend
+    End If
+    If digitCount = 0 OrElse LCase(Mid(sourceToken, position, 1)) <> "p" Then _
+        Return 0
+    position += 1
+    If Mid(sourceToken, position, 1) = "+" OrElse _
+       Mid(sourceToken, position, 1) = "-" Then position += 1
+    Dim exponentStart As Long = position
+    While position <= Len(sourceToken) AndAlso _
+          Asc(sourceToken, position) >= Asc("0") AndAlso _
+          Asc(sourceToken, position) <= Asc("9")
+        position += 1
+    Wend
+    If position = exponentStart Then Return 0
+
+    Dim literalEnd As Long = position - 1
+    Dim suffix As String = LCase(Mid(sourceToken, position, 1))
+    Dim freeBasicType As String = "Double"
+    If suffix = "f" Then
+        freeBasicType = "Single"
+        position += 1
+    ElseIf suffix = "l" Then
+        freeBasicType = "CLongDouble"
+        position += 1
+    End If
+    If position <= Len(sourceToken) AndAlso _
+       IsIdentifierPart(Asc(sourceToken, position)) <> 0 Then Return 0
+
+    Dim literal As String = Left(sourceToken, literalEnd)
+    Dim longDoubleValue As String = _
+        "CLongDoubleFromStringValue(StrPtr(!""" & literal & """))"
+    Select Case freeBasicType
+    Case "Single"
+        freeBasicToken = "CSng(" & longDoubleValue & ")"
+    Case "CLongDouble"
+        freeBasicToken = longDoubleValue
+    Case Else
+        freeBasicToken = "CDbl(" & longDoubleValue & ")"
+    End Select
+    translation.genericC.header.usesCLongDouble = -1
+    Return -1
 End Function
 
 Private Function GenericIntegerMacroCastFloatLiteralCandidate( _
@@ -1731,6 +1827,9 @@ Private Function TryTranslateGenericHeaderMacroCast( _
     End If
     If operandWasResolved = 0 AndAlso _
        GenericIntegerMacroCandidate(operand) <> 0 AndAlso _
+       GenericMacroExpressionContainsIdentifier(operand) = 0 AndAlso _
+       GenericMacroExpressionContainsTypeCast( _
+        translation, operand, parameterNames(), parameterCount) = 0 AndAlso _
        GenericMacroOperandReferencesParameter( _
         operand, parameterNames(), parameterCount) = 0 AndAlso _
        TranslateGenericHeaderIntegerExpression( _
@@ -1740,6 +1839,20 @@ Private Function TryTranslateGenericHeaderMacroCast( _
         ' form, including a negative literal. Static C casts still need the
         ' operand's C integer-constant-expression semantics.
         operandWasResolved = -1
+    End If
+    If operandWasResolved = 0 AndAlso _
+       depth + 1 < MAX_GENERIC_MACRO_EXPRESSION_DEPTH Then
+        ' C headers commonly stack casts, such as (unsigned)(unsigned char)x.
+        ' Lower the inner cast before the outer cast so no C type token escapes
+        ' into the generated FreeBASIC expression.
+        Dim nestedCastExpression As String
+        If TryTranslateGenericHeaderMacroCast( _
+            translation, operand, nestedCastExpression, parameterNames(), _
+            freeParameterNames(), parameterCount, integerDivisionAssumed, _
+            depth + 1, dynamicIntegerDivision) = 2 Then
+            freeBasicOperand = nestedCastExpression
+            operandWasResolved = -1
+        End If
     End If
     If operandWasResolved = 0 AndAlso _
        TranslateGenericHeaderMacroExpressionWithParameters( _
@@ -1870,6 +1983,9 @@ Private Function GenericMacroTokenNumber( _
     End If
 
     If isFloatingPoint <> 0 Then
+        If isHexadecimal <> 0 Then _
+            Return TranslateGenericHexFloatingToken( _
+                translation, sourceToken, freeBasicToken)
         Dim floatingText As String = sourceToken
         Dim lastByte As Long = Asc(floatingText, Len(floatingText))
         If lastByte = Asc("f") OrElse lastByte = Asc("F") Then
@@ -1879,7 +1995,6 @@ Private Function GenericMacroTokenNumber( _
         ElseIf lastByte = Asc("l") OrElse lastByte = Asc("L") Then
             Return 0
         End If
-        If isHexadecimal <> 0 Then Return 0
         freeBasicToken = floatingText
         Return -1
     End If
@@ -2388,6 +2503,103 @@ Private Function TranslateGenericHeaderSizeofMacroExpression( _
     Return -1
 End Function
 
+Private Function NormalizeGenericHeaderMacroSizeofExpressions( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceExpression As String, parameterNames() As String, _
+    freeParameterNames() As String, ByVal parameterCount As Long, _
+    ByVal integerDivisionAssumed As Long, ByVal depth As Long, _
+    ByRef normalizedExpression As String _
+) As Long
+    normalizedExpression = ""
+    Dim topLevelExpression As String = _
+        GenericMacroStripOuterParentheses(Trim(sourceExpression))
+    If Len(topLevelExpression) >= 7 AndAlso _
+       LCase(Left(topLevelExpression, 6)) = "sizeof" AndAlso _
+       IsIdentifierPart(Asc(topLevelExpression, 7)) = 0 Then
+        Dim groupOpen As Long = 7
+        While groupOpen <= Len(topLevelExpression) AndAlso _
+              IsSpaceByte(Asc(topLevelExpression, groupOpen)) <> 0
+            groupOpen += 1
+        Wend
+        If groupOpen <= Len(topLevelExpression) AndAlso _
+           Asc(topLevelExpression, groupOpen) = Asc("(") Then
+            Dim groupClose As Long = groupOpen
+            If ScanSimpleExpressionGroup( _
+                topLevelExpression, groupClose, Asc("("), Asc(")")) <> 0 AndAlso _
+               Trim(Mid(topLevelExpression, groupClose)) = "" Then
+                ' The caller translates a top-level sizeof with its existing
+                ' type-context path, including function-pointer typedefs.
+                normalizedExpression = sourceExpression
+                Return -1
+            End If
+        End If
+    End If
+
+    Dim position As Long = 1
+    While position <= Len(sourceExpression)
+        Dim currentByte As Long = Asc(sourceExpression, position)
+        If currentByte = Asc(Chr(34)) OrElse currentByte = Asc("'") Then
+            Dim quoteByte As Long = currentByte
+            Dim literalStart As Long = position
+            position += 1
+            While position <= Len(sourceExpression)
+                currentByte = Asc(sourceExpression, position)
+                If currentByte = Asc("\") Then
+                    position += 2
+                    Continue While
+                End If
+                position += 1
+                If currentByte = quoteByte Then Exit While
+            Wend
+            normalizedExpression &= Mid( _
+                sourceExpression, literalStart, position - literalStart)
+            Continue While
+        End If
+
+        If IsIdentifierStart(currentByte) <> 0 Then
+            Dim tokenStart As Long = position
+            position += 1
+            While position <= Len(sourceExpression) AndAlso _
+                  IsIdentifierPart(Asc(sourceExpression, position)) <> 0
+                position += 1
+            Wend
+            Dim tokenText As String = Mid( _
+                sourceExpression, tokenStart, position - tokenStart)
+            If LCase(tokenText) = "sizeof" Then
+                Dim groupOpen As Long = position
+                While groupOpen <= Len(sourceExpression) AndAlso _
+                      IsSpaceByte(Asc(sourceExpression, groupOpen)) <> 0
+                    groupOpen += 1
+                Wend
+                If groupOpen <= Len(sourceExpression) AndAlso _
+                   Asc(sourceExpression, groupOpen) = Asc("(") Then
+                    Dim groupClose As Long = groupOpen
+                    If ScanSimpleExpressionGroup( _
+                        sourceExpression, groupClose, Asc("("), Asc(")")) = 0 Then _
+                        Return 0
+                    Dim sizeofExpression As String = Mid( _
+                        sourceExpression, tokenStart, groupClose - tokenStart)
+                    Dim freeBasicSizeof As String
+                    If TranslateGenericHeaderSizeofMacroExpression( _
+                        translation, sizeofExpression, parameterNames(), _
+                        freeParameterNames(), parameterCount, 0, _
+                        integerDivisionAssumed, depth, freeBasicSizeof) = 0 Then _
+                        Return 0
+                    normalizedExpression &= freeBasicSizeof
+                    position = groupClose
+                    Continue While
+                End If
+            End If
+            normalizedExpression &= tokenText
+            Continue While
+        End If
+
+        normalizedExpression &= Chr(currentByte)
+        position += 1
+    Wend
+    Return -1
+End Function
+
 Private Function TranslateGenericHeaderMacroExpressionWithParameters( _
     ByRef translation As C2fbTranslationContext, _
     ByVal rawValue As String, ByRef freeBasicExpression As String, _
@@ -2403,6 +2615,12 @@ Private Function TranslateGenericHeaderMacroExpressionWithParameters( _
         translation, stringCastExpression, freeBasicExpression) <> 0 Then Return -1
     Dim normalizedValue As String
     If RewriteGenericMacroCharacterConstants(rawValue, normalizedValue) = 0 Then Return 0
+    Dim normalizedSizeofValue As String
+    If NormalizeGenericHeaderMacroSizeofExpressions( _
+        translation, normalizedValue, parameterNames(), freeParameterNames(), _
+        parameterCount, integerDivisionAssumed, depth, _
+        normalizedSizeofValue) = 0 Then Return 0
+    normalizedValue = normalizedSizeofValue
     Dim castExpression As String = GenericMacroStripOuterParentheses(normalizedValue)
     If TranslateGenericHeaderSizeofMacroExpression( _
         translation, castExpression, parameterNames(), freeParameterNames(), _
@@ -4441,7 +4659,8 @@ Private Function GenericTypeMacroValue( _
         Case "void", "char", "signed", "unsigned", "short", "int", "long", _
              "float", "double", "_Bool", "bool", "size_t", "uintptr_t", _
              "ptrdiff_t", "int8_t", "uint8_t", "int16_t", "uint16_t", _
-             "int32_t", "uint32_t", "int64_t", "uint64_t", "va_list", "wchar_t", _
+             "int32_t", "uint32_t", "int64_t", "uint64_t", "va_list", _
+             "__gnuc_va_list", "__builtin_va_list", "wchar_t", _
              "_Atomic"
             hasTypeSpecifier = -1
         Case Else

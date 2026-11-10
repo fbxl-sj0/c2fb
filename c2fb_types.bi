@@ -136,11 +136,52 @@ Private Function ParseCTypeModel( _
     parsedType.baseName = ""
     parsedType.pointerDepth = 0
     parsedType.isConst = 0
+    parsedType.volatileMask = 0
     parsedType.isEnum = 0
     parsedType.isStruct = 0
     parsedType.isUnion = 0
     parsedType.hasUnsupportedSyntax = 0
     If firstToken > lastToken Then Return 0
+
+    ' C11 spells an atomic type as _Atomic(type-name). Its storage layout is
+    ' the layout of the wrapped type; atomic access semantics are lowered by
+    ' the body adapter when that mode is enabled.
+    Dim normalizedTokens(0 To lastToken - firstToken) As String
+    Dim normalizedCount As Long = 0
+    Dim hasAtomicTypeWrapper As Long = 0
+    Dim tokenIndex As Long = firstToken
+    While tokenIndex <= lastToken
+        If tokens(tokenIndex) = "_Atomic" AndAlso _
+           tokenIndex < lastToken AndAlso tokens(tokenIndex + 1) = "(" Then
+            Dim nestingDepth As Long = 1
+            Dim closingToken As Long = tokenIndex + 2
+            While closingToken <= lastToken AndAlso nestingDepth > 0
+                If tokens(closingToken) = "(" Then
+                    nestingDepth += 1
+                ElseIf tokens(closingToken) = ")" Then
+                    nestingDepth -= 1
+                End If
+                If nestingDepth > 0 Then closingToken += 1
+            Wend
+            If nestingDepth <> 0 Then Return 0
+            For innerToken As Long = tokenIndex + 2 To closingToken - 1
+                normalizedTokens(normalizedCount) = tokens(innerToken)
+                normalizedCount += 1
+            Next
+            tokenIndex = closingToken + 1
+            hasAtomicTypeWrapper = -1
+        Else
+            normalizedTokens(normalizedCount) = tokens(tokenIndex)
+            normalizedCount += 1
+            tokenIndex += 1
+        End If
+    Wend
+    If hasAtomicTypeWrapper <> 0 Then
+        If normalizedCount <= 0 Then Return 0
+        ReDim Preserve normalizedTokens(0 To normalizedCount - 1)
+        Return ParseCTypeModel( _
+            normalizedTokens(), 0, normalizedCount - 1, parsedType)
+    End If
 
     Dim inArray As Long = 0
     For tokenIndex As Long = firstToken To lastToken
@@ -159,13 +200,16 @@ Private Function ParseCTypeModel( _
             inArray = 0
         Case "const"
             If parsedType.pointerDepth = 0 Then parsedType.isConst = -1
+        Case "volatile", "__volatile", "__volatile__"
+            parsedType.volatileMask = parsedType.volatileMask Or _
+                (1 Shl parsedType.pointerDepth)
         Case "struct"
             parsedType.isStruct = -1
         Case "union"
             parsedType.isUnion = -1
         Case "enum"
             parsedType.isEnum = -1
-        Case "static", "extern", "inline", "register", "volatile", "restrict", _
+        Case "auto", "static", "extern", "inline", "register", "restrict", _
              "__extension__", _
              "SQLITE_PRIVATE", "SQLITE_API", "SQLITE_EXTERN", _
              "__restrict", "__restrict__", "_Atomic", "cdecl", "__cdecl", _
@@ -194,6 +238,15 @@ Private Function ParseCTypeModel( _
     If parsedType.baseName = "" Then Return 0
     parsedType.baseName = NormalizeCPrimitiveTypeSpelling(parsedType.baseName)
     Return -1
+End Function
+
+Private Function C2fbVolatileQualifierMask( _
+    tokens() As String, ByVal firstToken As Long, ByVal lastToken As Long _
+) As Long
+    Dim parsedType As C2fbCTypeModel
+    If ParseCTypeModel(tokens(), firstToken, lastToken, parsedType) = 0 OrElse _
+       parsedType.hasUnsupportedSyntax <> 0 Then Return -1
+    Return parsedType.volatileMask
 End Function
 
 /' end of c2fb_types.bi '/

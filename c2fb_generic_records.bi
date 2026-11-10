@@ -17,6 +17,9 @@
         - Emit scalar bitfields only when C and FreeBASIC storage extents match.
         - Preserve explicit packing directives in emitted record layouts.
         - Parse record fields into shared field-binding models.
+        - Ignore non-layout string-array attributes while rejecting attributes
+          that can change field layout.
+        - Map supported anonymous enum members to the target C int field layout.
         - Preserve anonymous and named inline struct/union members in record output.
         - Replace trailing byte-tail arrays with pointer accessor macros.
 
@@ -40,6 +43,21 @@ Declare Sub AppendC2fbDeclarationInSourceUnit( _
 
 Declare Function GenericRecordOnlyPackedTopLevelAggregate( _
     fields() As GenericRecordField, ByVal fieldCount As Long _
+) As Long
+
+Declare Function GenericRecordBindingNaturalAlignmentBytes( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef recordBinding As C2fbRecordBindingModel _
+) As Long
+
+Declare Function GenericRecordBindingHasNestedAggregate( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef recordBinding As C2fbRecordBindingModel _
+) As Long
+
+Declare Function GenericPreprocessorTypeWidthInBits( _
+    ByRef translation As C2fbTranslationContext, ByVal macroName As String, _
+    ByVal fallbackBytes As Long _
 ) As Long
 
 Private Function ParseGenericRecordTypedefTail( _
@@ -457,6 +475,13 @@ Private Function PrepareGenericHeaderRecords( _
                 If plan.undefBeforeName = "" Then _
                     plan.undefBeforeName = aliasUndefBeforeName
             End If
+            If .recordAlias <> "" AndAlso .typedefAlignment > 0 Then
+                Dim typedefAliasIndex As Long = GenericHeaderTypeAliasIndexInHeader( _
+                    translation.genericC.header, .recordAlias, 0)
+                If typedefAliasIndex >= 0 Then _
+                    translation.genericC.header.headerTypeAliases( _
+                        typedefAliasIndex).alignmentValue = .typedefAlignment
+            End If
         End With
         translation.genericC.header.recordPlans(entryIndex) = plan
     Next
@@ -760,6 +785,47 @@ Private Sub ValidateGenericHeaderRecordLayouts( _
                         fields(itemIndex).zeroArrayPreviousArrayCount
                 Next
             End If
+            Dim hasNestedAggregate As Long = _
+                GenericRecordBindingHasNestedAggregate( _
+                    translation, recordBinding)
+            Dim naturalAlignment As Long = _
+                GenericRecordBindingNaturalAlignmentBytes( _
+                    translation, recordBinding)
+            If naturalAlignment <= 0 AndAlso hasNestedAggregate <> 0 Then
+                Dim pointerWidth As Long = GenericPreprocessorTypeWidthInBits( _
+                    translation, "__SIZEOF_POINTER__", 4)
+                If pointerWidth > 0 AndAlso pointerWidth Mod 8 = 0 Then _
+                    naturalAlignment = pointerWidth \ 8
+            End If
+            Dim aliasNaturalAlignment As Long = naturalAlignment
+            If recordBinding.alignmentValue > aliasNaturalAlignment Then _
+                aliasNaturalAlignment = recordBinding.alignmentValue
+            ' Record-level alignment must propagate when a later record embeds this tag.
+            recordBinding.naturalAlignmentValue = aliasNaturalAlignment
+            Dim naturalAliasIndex As Long = _
+                GenericHeaderTypeAliasIndexByFreeBasicNameInHeader( _
+                    translation.genericC.header, _
+                    translation.genericC.header.recordPlans(entryIndex).freeBasicName)
+            If naturalAliasIndex >= 0 Then _
+                translation.genericC.header.headerTypeAliases( _
+                    naturalAliasIndex).naturalAlignmentValue = aliasNaturalAlignment
+            Dim naturalAliasName As String = _
+                translation.genericC.header.recordPlans(entryIndex).aliasFreeBasicName
+            If naturalAliasName <> "" Then
+                naturalAliasIndex = GenericHeaderTypeAliasIndexByFreeBasicNameInHeader( _
+                    translation.genericC.header, naturalAliasName)
+                If naturalAliasIndex >= 0 Then _
+                    translation.genericC.header.headerTypeAliases( _
+                        naturalAliasIndex).naturalAlignmentValue = aliasNaturalAlignment
+            End If
+            If naturalAlignment > 0 AndAlso _
+               recordBinding.alignmentValue <= naturalAlignment Then _
+                recordBinding.alignmentValue = 0
+            If recordBinding.packValue = 0 AndAlso _
+               recordBinding.isPacked = 0 AndAlso _
+               naturalAlignment > 0 AndAlso _
+               hasNestedAggregate <> 0 Then _
+                recordBinding.packValue = naturalAlignment
             translation.genericC.header.recordPlans(entryIndex).binding = recordBinding
             translation.genericC.header.recordPlans(entryIndex).bindingReady = -1
         End With
@@ -795,11 +861,13 @@ Private Sub WriteGenericHeaderRecordAliases( _
                 Case C2FB_RECORD_STRUCT, C2FB_RECORD_UNION
                     typeAlias.freeBasicName = plan.freeBasicName
                     typeAlias.targetType = plan.implementationName
+                    typeAlias.alignmentValue = 0
                     WriteC2fbTypeAlias( _
                         outputFile, typeAlias, plan.ifndefGuardName, plan.undefBeforeName)
                 Case C2FB_RECORD_ENUM
                     typeAlias.freeBasicName = plan.freeBasicName
                     typeAlias.targetType = "Long"
+                    typeAlias.alignmentValue = 0
                     WriteC2fbTypeAlias( _
                         outputFile, typeAlias, plan.ifndefGuardName, plan.undefBeforeName)
                 End Select
@@ -841,6 +909,7 @@ Private Sub WriteGenericHeaderRecordAliases( _
                    translation.genericC.header.headerTypeAliases(ordinaryAliasIndex).isForward = 0 Then
                     typeAlias.freeBasicName = plan.aliasFreeBasicName
                     typeAlias.targetType = plan.freeBasicName
+                    typeAlias.alignmentValue = .typedefAlignment
                     WriteC2fbTypeAlias( _
                         outputFile, typeAlias, plan.ifndefGuardName, "")
                     MarkGenericHeaderTypeAliasEmittedInHeader( _
@@ -851,6 +920,7 @@ Private Sub WriteGenericHeaderRecordAliases( _
                 typeAlias.freeBasicName = _
                     plan.useSiteTypeAliases(useSiteAliasIndex)
                 typeAlias.targetType = plan.freeBasicName
+                typeAlias.alignmentValue = 0
                 WriteC2fbTypeAlias( _
                     outputFile, typeAlias, plan.ifndefGuardName, "")
             Next
@@ -865,8 +935,55 @@ End Sub
 /' ------------------------------------------------------------------------- '/
 
 Private Function GenericFieldHasUnsupportedAttribute(ByVal declaration As String) As Long
-    Dim lowered As String = LCase(declaration)
-    If InStr(lowered, "__attribute__") <> 0 OrElse InStr(lowered, "__declspec") <> 0 Then Return -1
+    Dim position As Long = 1
+    While position <= Len(declaration)
+        If IsIdentifierStart(Asc(declaration, position)) <> 0 Then
+            Dim tokenStart As Long = position
+            position += 1
+            While position <= Len(declaration) AndAlso _
+                  IsIdentifierPart(Asc(declaration, position)) <> 0
+                position += 1
+            Wend
+            Dim token As String = LCase(Mid(declaration, tokenStart, _
+                                            position - tokenStart))
+            Select Case token
+            Case "__declspec"
+                Return -1
+            Case "__attribute__"
+                Dim groupPosition As Long = position
+                While groupPosition <= Len(declaration) AndAlso _
+                      IsSpaceByte(Asc(declaration, groupPosition)) <> 0
+                    groupPosition += 1
+                Wend
+                If groupPosition > Len(declaration) OrElse _
+                   Asc(declaration, groupPosition) <> Asc("(") Then Return -1
+
+                Dim attributeGroupStart As Long = groupPosition
+                If ScanSimpleExpressionGroup( _
+                    declaration, groupPosition, Asc("("), Asc(")")) = 0 Then _
+                    Return -1
+
+                Dim attributeTokens() As String
+                Dim attributeTokenCount As Long
+                TokenizeCDeclaration( _
+                    Mid(declaration, attributeGroupStart, _
+                        groupPosition - attributeGroupStart), _
+                    attributeTokens(), attributeTokenCount)
+                For attributeIndex As Long = 0 To attributeTokenCount - 1
+                    Select Case LCase(attributeTokens(attributeIndex))
+                    Case "(", ")", ",", "nonstring", "__nonstring__"
+                        ' GCC uses nonstring only for diagnostics; it does not
+                        ' change the field's storage or ABI layout.
+                    Case Else
+                        Return -1
+                    End Select
+                Next
+                position = groupPosition
+            End Select
+        Else
+            position += 1
+        End If
+    Wend
     Return 0
 End Function
 
@@ -1016,17 +1133,6 @@ Private Function ResolveGenericRecordCallbackArrayTypeInContext( _
     Return 0
 End Function
 
-Private Function GenericRecordLongDoubleAlignmentStorageType( _
-    ByRef translation As C2fbTranslationContext _
-) As String
-    Select Case GenericHeaderCLongDoubleAlignmentBytes(translation)
-    Case 16: Return "Integer<128>"
-    Case 8: Return "LongInt"
-    Case 4: Return "Long"
-    End Select
-    Return ""
-End Function
-
 Private Function TranslateGenericRecordFieldWithTokens( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -1039,6 +1145,42 @@ Private Function TranslateGenericRecordFieldWithTokens( _
 ) As Long
     If GenericFieldHasUnsupportedAttribute(sourceDeclarator) <> 0 Then Return 0
     If tokenCount < 2 OrElse tokenCount >= MAX_TYPE_WORDS Then Return 0
+    Dim anonymousEnumBody As String
+    Dim hasAnonymousEnumType As Long = _
+        GenericAnonymousEnumFieldTypeBody( _
+            translation, declaration, anonymousEnumBody)
+    Dim savedCommonType As String = commonType
+    Dim savedCommonTypeTokenCount As Long = commonTypeTokenCount
+    If hasAnonymousEnumType <> 0 Then
+        Dim enumStart As Long
+        Dim enumEnd As Long
+        If GenericFindAnonymousEnumBody( _
+            declaration, anonymousEnumBody, enumStart, enumEnd) = 0 Then Return 0
+        If firstDeclarator <> 0 Then
+            savedCommonType = Trim(Left(declaration, enumEnd))
+            Dim savedTypeTokens() As String
+            TokenizeCDeclaration( _
+                savedCommonType, savedTypeTokens(), savedCommonTypeTokenCount)
+            If savedCommonTypeTokenCount = 0 Then Return 0
+        End If
+        Dim normalizedDeclaration As String = _
+            Left(declaration, enumStart - 1) & "int" & _
+            Mid(declaration, enumEnd + 1)
+        Dim normalizedTokens() As String
+        Dim normalizedTokenCount As Long
+        TokenizeCDeclaration( _
+            normalizedDeclaration, normalizedTokens(), normalizedTokenCount)
+        If normalizedTokenCount < 2 OrElse _
+           normalizedTokenCount >= MAX_TYPE_WORDS Then Return 0
+        ReDim tokens(0 To normalizedTokenCount - 1)
+        For normalizedTokenIndex As Long = 0 To normalizedTokenCount - 1
+            tokens(normalizedTokenIndex) = normalizedTokens(normalizedTokenIndex)
+        Next
+        declaration = normalizedDeclaration
+        tokenCount = normalizedTokenCount
+        commonType = "int"
+        commonTypeTokenCount = 1
+    End If
     Dim bitfieldColonIndex As Long = -1
     Dim parenthesisDepth As Long = 0
     Dim bracketDepth As Long = 0
@@ -1114,10 +1256,16 @@ Private Function TranslateGenericRecordFieldWithTokens( _
 
     Dim arrayTypeAliasIndex As Long = -1
     Dim callbackResult As C2fbCallbackTypeResultModel
-    ResolveCBodyCallbackTypeInContext( _
-        translation, catalog, tokens(), 0, declaratorTokenCount - 1, _
-        callbackResult, 0, C2FB_TYPE_MAPPING_GENERIC_HEADER)
-    If callbackResult.status <> C2FB_CALLBACK_TYPE_CONVERTED AndAlso _
+    ' An inline anonymous enum member is an integer object, not a callback.
+    If hasAnonymousEnumType <> 0 Then
+        callbackResult.status = C2FB_CALLBACK_TYPE_NOT_CALLBACK
+    Else
+        ResolveCBodyCallbackTypeInContext( _
+            translation, catalog, tokens(), 0, declaratorTokenCount - 1, _
+            callbackResult, 0, C2FB_TYPE_MAPPING_GENERIC_HEADER)
+    End If
+    If hasAnonymousEnumType = 0 AndAlso _
+       callbackResult.status <> C2FB_CALLBACK_TYPE_CONVERTED AndAlso _
        Len(bindingOrder) > 0 AndAlso InStr(bindingOrder, "A") <> 0 Then _
         ResolveGenericRecordCallbackArrayTypeInContext( _
             translation, catalog, tokens(), declaratorTokenCount, _
@@ -1161,7 +1309,11 @@ Private Function TranslateGenericRecordFieldWithTokens( _
         Dim baseTokens() As String
         Dim baseTokenCount As Long
         Dim commonTypeIsFunctionType As Long = 0
-        TokenizeCDeclaration(commonType, baseTokens(), baseTokenCount)
+        Dim typeTextForResolution As String = commonType
+        ' The target's default C enum representation uses int-sized storage
+        ' when all enumerators fit int. The constants are indexed separately.
+        If hasAnonymousEnumType <> 0 Then typeTextForResolution = "int"
+        TokenizeCDeclaration(typeTextForResolution, baseTokens(), baseTokenCount)
         If baseTokenCount = 0 Then Return 0
         For tokenIndex As Long = 0 To baseTokenCount - 1
             Dim callbackAliasIndex As Long = _
@@ -1470,19 +1622,8 @@ Private Function TranslateGenericRecordFieldWithTokens( _
     If recordField.fieldType = "" OrElse recordField.fieldType = "void" Then Return 0
     If GenericHeaderTypeIsOpaqueEmptyRecordInHeader( _
         translation.genericC.header, recordField.fieldType) <> 0 Then Return 0
-    ' crt/longdouble.bi preserves C long double's bytes with byte-backed
-    ' storage. A hidden union member supplies the C field alignment while
-    ' leaving the translated field directly accessible.
-    Dim longDoubleAliasStorage As String = GenericHeaderTypeAliasStorageTypeInHeader( _
-        translation.genericC.header, recordField.fieldType, 0)
-    If InStr(recordField.fieldType, "CLongDouble") <> 0 OrElse _
-       longDoubleAliasStorage = "CLongDouble" Then
-        If InStr(recordField.fieldType, " Ptr") = 0 Then
-            recordField.alignmentStorageType = _
-                GenericRecordLongDoubleAlignmentStorageType(translation)
-            If recordField.alignmentStorageType = "" Then Return 0
-        End If
-    End If
+    ' crt/longdouble.bi carries the target C long-double size and alignment.
+    ' Keep it as a direct member so body translation can resolve the C field.
     If bitfieldColonIndex >= 0 Then
         If bindingOrder <> "" OrElse recordField.arrayCount <> 0 Then Return 0
         Dim storageWidth As Long = GenericRecordBitFieldStorageWidthInBits( _
@@ -1494,6 +1635,10 @@ Private Function TranslateGenericRecordFieldWithTokens( _
     End If
     recordField.name = fieldName
     recordField.sourceName = fieldName
+    If hasAnonymousEnumType <> 0 Then
+        commonType = savedCommonType
+        commonTypeTokenCount = savedCommonTypeTokenCount
+    End If
     Return -1
 End Function
 
@@ -1981,6 +2126,37 @@ Private Function GenericRecordBitFieldNeedsFullStorage( _
     Return CInt(packingCap < storageBytes) * -1
 End Function
 
+Private Function GenericRecordNestedTypeAlignmentBytes( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal freeBasicType As String _
+) As Long
+    Dim helperPrefix As String = _
+        LCase(translation.genericC.policy.generatedNamePrefix)
+    If helperPrefix = "" Then
+        helperPrefix = "_c2fb_inline_"
+    Else
+        helperPrefix &= "_c2fb_inline_"
+    End If
+    If Left(LCase(freeBasicType), Len(helperPrefix)) <> helperPrefix Then _
+        Return 0
+    For planIndex As Long = 0 To translation.sourceUnit.declarationCount - 1
+        With translation.genericC.header.recordPlans(planIndex)
+            For nestedIndex As Long = 0 To .nestedBindingCount - 1
+                Dim nestedBinding As C2fbRecordBindingModel = _
+                    .nestedBindings(nestedIndex)
+                If LCase(nestedBinding.freeBasicName) <> _
+                   LCase(freeBasicType) Then Continue For
+                If nestedBinding.naturalAlignmentValue > 0 Then _
+                    Return nestedBinding.naturalAlignmentValue
+                If nestedBinding.alignmentValue > 0 Then _
+                    Return nestedBinding.alignmentValue
+                Return 0
+            Next
+        End With
+    Next
+    Return 0
+End Function
+
 Private Function GenericRecordFieldAlignmentBytes( _
     ByRef translation As C2fbTranslationContext, ByVal fieldType As String _
 ) As Long
@@ -2002,7 +2178,34 @@ Private Function GenericRecordFieldAlignmentBytes( _
 
     Dim aliasStorageType As String = GenericHeaderTypeAliasStorageTypeInHeader( _
         translation.genericC.header, fieldType, 0)
-    If aliasStorageType <> "" Then fieldType = aliasStorageType
+    If InStr(LCase(fieldType), "clongdouble") <> 0 OrElse _
+       LCase(aliasStorageType) = "clongdouble" Then _
+        Return GenericHeaderCLongDoubleAlignmentBytes(translation)
+
+    Dim naturalTypeAliasIndex As Long = _
+        GenericHeaderTypeAliasIndexByFreeBasicNameInHeader( _
+            translation.genericC.header, fieldType)
+    If naturalTypeAliasIndex >= 0 Then
+        With translation.genericC.header.headerTypeAliases(naturalTypeAliasIndex)
+            If .naturalAlignmentValue > .alignmentValue Then _
+                Return .naturalAlignmentValue
+            If .alignmentValue > 0 Then Return .alignmentValue
+        End With
+    End If
+
+    Dim nestedAlignment As Long = GenericRecordNestedTypeAlignmentBytes( _
+        translation, fieldType)
+    If nestedAlignment > 0 Then Return nestedAlignment
+
+    Dim mappedTypeAlignment As Long = _
+        GenericTypeOverrideAlignmentByFreeBasicTypeInPolicy( _
+            translation.genericC.policy, fieldType)
+    If mappedTypeAlignment > 0 Then Return mappedTypeAlignment
+
+    If aliasStorageType <> "" AndAlso _
+       LCase(aliasStorageType) <> "record" AndAlso _
+       LCase(aliasStorageType) <> "union" Then _
+        fieldType = aliasStorageType
 
     Select Case LCase(fieldType)
     Case "byte", "ubyte", "boolean", "c2fb_c_char", "c2fb_c_uchar"
@@ -2029,6 +2232,73 @@ Private Function GenericRecordFieldAlignmentBytes( _
     Case "clongdouble"
         Return GenericHeaderCLongDoubleAlignmentBytes(translation)
     End Select
+
+    If Left(LCase(fieldType), Len("_c2fb_record_")) = _
+       "_c2fb_record_" Then
+        Dim pointerWidth As Long = GenericPreprocessorTypeWidthInBits( _
+            translation, "__SIZEOF_POINTER__", 4)
+        If pointerWidth > 0 AndAlso pointerWidth Mod 8 = 0 Then _
+            Return pointerWidth \ 8
+    End If
+    Return 0
+End Function
+
+Private Function GenericRecordBindingNaturalAlignmentBytes( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef recordBinding As C2fbRecordBindingModel _
+) As Long
+    Dim maximumAlignment As Long = 1
+    For itemIndex As Long = 0 To recordBinding.itemCount - 1
+        With recordBinding.items(itemIndex)
+            If .kind <> C2FB_RECORD_BINDING_ITEM_FIELD Then Continue For
+            Dim fieldAlignment As Long = _
+                GenericRecordFieldAlignmentBytes(translation, .fieldType)
+            If fieldAlignment <= 0 Then Return 0
+
+            Dim packingCap As Long = .packValue
+            If packingCap = 0 Then packingCap = recordBinding.packValue
+            If packingCap = 0 AndAlso recordBinding.isPacked <> 0 Then _
+                packingCap = 1
+            If packingCap > 0 AndAlso fieldAlignment > packingCap Then _
+                fieldAlignment = packingCap
+            If fieldAlignment > maximumAlignment Then _
+                maximumAlignment = fieldAlignment
+        End With
+    Next
+    Return maximumAlignment
+End Function
+
+Private Function GenericRecordBindingHasNestedAggregate( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef recordBinding As C2fbRecordBindingModel _
+) As Long
+    For itemIndex As Long = 0 To recordBinding.itemCount - 1
+        With recordBinding.items(itemIndex)
+            If .kind = C2FB_RECORD_BINDING_ITEM_ANONYMOUS_BEGIN OrElse _
+               .alignmentStorageType <> "" Then Return -1
+            If .kind <> C2FB_RECORD_BINDING_ITEM_FIELD Then Continue For
+
+            Dim fieldType As String = Trim(.fieldType)
+            If Left(LCase(fieldType), Len("const ")) = "const " Then _
+                fieldType = Trim(Mid(fieldType, Len("const ") + 1))
+            Dim pointerDepth As Long = 0
+            While Right(LCase(fieldType), Len(" ptr")) = " ptr"
+                fieldType = Trim(Left(fieldType, Len(fieldType) - Len(" ptr")))
+                pointerDepth += 1
+            Wend
+            If pointerDepth > 0 Then Continue For
+
+            Dim aliasStorageType As String = _
+                GenericHeaderTypeAliasStorageTypeInHeader( _
+                    translation.genericC.header, fieldType, 0)
+            If InStr(LCase(fieldType), "clongdouble") <> 0 OrElse _
+               LCase(aliasStorageType) = "clongdouble" Then Return -1
+            If LCase(aliasStorageType) = "record" OrElse _
+               LCase(aliasStorageType) = "union" OrElse _
+               Left(LCase(fieldType), Len("_c2fb_record_")) = _
+                   "_c2fb_record_" Then Return -1
+        End With
+    Next
     Return 0
 End Function
 
@@ -2294,6 +2564,15 @@ Private Function AppendGenericNamedAggregateField( _
                 nestedFields(itemIndex).zeroArrayPreviousArrayCount
         Next
     End If
+    nestedBinding.naturalAlignmentValue = _
+        GenericRecordBindingNaturalAlignmentBytes(translation, nestedBinding)
+    If nestedBinding.naturalAlignmentValue <= 0 AndAlso _
+       GenericRecordBindingHasNestedAggregate(translation, nestedBinding) <> 0 Then
+        Dim pointerWidth As Long = GenericPreprocessorTypeWidthInBits( _
+            translation, "__SIZEOF_POINTER__", 4)
+        If pointerWidth > 0 AndAlso pointerWidth Mod 8 = 0 Then _
+            nestedBinding.naturalAlignmentValue = pointerWidth \ 8
+    End If
     If recordPlan.nestedBindingCount >= MAX_FUNCTIONS Then _
         ReportError("record contains too many nested aggregate types")
     If recordPlan.nestedBindingCount > UBound(recordPlan.nestedBindings) Then _
@@ -2450,7 +2729,11 @@ Private Function ParseGenericRecordFields( _
                 Dim tokenRanges() As C2fbTokenRangeModel
                 Dim tokenRangeCount As Long = 0
                 Dim sourceRangesReady As Long = 0
-                If .tokenCount > 0 AndAlso _
+                ' Harmless GCC attributes are removed before declaration parsing.
+                ' Re-tokenize that normalized text instead of reusing tokens that
+                ' still contain an attribute group.
+                If InStr(LCase(.text), "__attribute__") = 0 AndAlso _
+                   .tokenCount > 0 AndAlso _
                    SplitC2fbTokenList( _
                        .tokens(), 0, .tokenCount - 1, _
                        tokenRanges(), tokenRangeCount) <> 0 AndAlso _
@@ -2565,6 +2848,55 @@ End Function
 /' Record layout emission                                                  '/
 /' ------------------------------------------------------------------------- '/
 
+Private Function GenericDeferredCallbackFieldType( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal fieldType As String _
+) As String
+    Dim tokens() As String
+    Dim tokenCount As Long
+    TokenizeCDeclaration(fieldType, tokens(), tokenCount)
+    For tokenIndex As Long = 0 To tokenCount - 1
+        For aliasIndex As Long = 0 To _
+            translation.genericC.header.headerTypeAliasCount - 1
+            With translation.genericC.header.headerTypeAliases(aliasIndex)
+                If .isFunction = 0 OrElse .deferredAfterRecords = 0 Then _
+                    Continue For
+                If tokens(tokenIndex) = .freeBasicName Then Return "Any Ptr"
+            End With
+        Next
+    Next
+    Return fieldType
+End Function
+
+Private Sub MakeDeferredCallbackRecordFieldsOpaque( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef recordBinding As C2fbRecordBindingModel _
+)
+    ' Indirect callback calls are outside the body subset. A record field for
+    ' a callback deferred until after layouts only needs pointer-sized storage.
+    For itemIndex As Long = 0 To recordBinding.itemCount - 1
+        With recordBinding.items(itemIndex)
+            If .kind <> C2FB_RECORD_BINDING_ITEM_FIELD Then Continue For
+            Dim fieldType As String = GenericDeferredCallbackFieldType( _
+                translation, .fieldType)
+            If fieldType <> .fieldType Then
+                .fieldType = fieldType
+                .alignmentStorageType = fieldType
+            End If
+        End With
+    Next
+    For fieldIndex As Long = 0 To recordBinding.fieldCount - 1
+        With recordBinding.fields(fieldIndex)
+            Dim fieldType As String = GenericDeferredCallbackFieldType( _
+                translation, .fieldType)
+            If fieldType <> .fieldType Then
+                .fieldType = fieldType
+                .alignmentStorageType = fieldType
+            End If
+        End With
+    Next
+End Sub
+
 Private Sub WriteGenericHeaderRecords( _
     ByRef translation As C2fbTranslationContext, _
     ByRef outputFile As C2fbGeneratedFileOutputModel, _
@@ -2607,18 +2939,9 @@ Private Sub WriteGenericHeaderRecords( _
                     .sourceSpan.startLocation)
                 Continue For
             End If
-            If .ignoredTypedefAlignment <> 0 Then
-                Dim diagnostic As C2fbDiagnosticModel
-                diagnostic.severity = C2FB_DIAGNOSTIC_SEVERITY_WARNING
-                diagnostic.code = "typedef-alignment-not-represented"
-                diagnostic.location = .sourceSpan.startLocation
-                diagnostic.message = _
-                    "FreeBASIC cannot preserve typedef alignment without changing SizeOf: " & _
-                    .recordAlias
-                AddC2fbDiagnostic(translation, diagnostic)
-                WriteC2fbDiagnostic(outputFile, diagnostic)
-            End If
             For nestedBindingIndex As Long = 0 To plan.nestedBindingCount - 1
+                MakeDeferredCallbackRecordFieldsOpaque( _
+                    translation, plan.nestedBindings(nestedBindingIndex))
                 WriteC2fbRecordBinding( _
                     outputFile, plan.nestedBindings(nestedBindingIndex), _
                     plan.ifndefGuardName, plan.undefBeforeName)
@@ -2626,6 +2949,7 @@ Private Sub WriteGenericHeaderRecords( _
             Next
             ' FreeBASIC defaults to the target C ABI. FIELD = N caps both
             ' member alignment and trailing record padding for packed layouts.
+            MakeDeferredCallbackRecordFieldsOpaque(translation, plan.binding)
             WriteC2fbRecordBinding( _
                 outputFile, plan.binding, plan.ifndefGuardName, "")
             conversionSummary.genericHeader.recordLayoutCount += 1

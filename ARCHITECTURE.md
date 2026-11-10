@@ -727,8 +727,9 @@ FreeBASIC body. Aggregated function, source-origin, and helper columns encode
 their values as JSON within CSV rows.
 
 The current `tests/test_c2fb.py` harness exercises `translate-simple`,
-`translate-preprocessed-tree`, and default SQLite header generation, including
-compiled C/FreeBASIC comparisons for body candidates. It does not exercise the
-`defines`, `fp-tables`, `functions`, `reconcile-functions`, `generic-header`, or
-generic-body adapters, so a successful harness run would not prove behavior
-parity for those command families.
+`translate-preprocessed-tree`, SQLite declaration, define, floating-point
+table, function-index, reconciliation, and API-table generation, as well as
+the generic-header and generic-body adapters. It also compiles generated
+bindings and compares selected body candidates with C behavior on FreeBASIC's
+native and GCC backends. These tests cover representative inputs; they do not
+prove semantic or ABI equivalence for every C program or target profile.

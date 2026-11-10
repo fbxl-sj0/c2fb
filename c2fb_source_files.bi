@@ -5,12 +5,13 @@
 
     Purpose:
 
-        Collect bounded, ordered source-file sets for C2FB passes.
+        Collect bounded, deterministically ordered source-file sets for C2FB passes.
 
     Responsibilities:
 
         - Append file names with optional duplicate suppression.
         - Enumerate supported C and FreeBASIC source extensions.
+        - Sort each enumerated file group by its relative path.
         - Optionally index nested FreeBASIC interfaces by their relative paths.
         - Apply engine-source exclusions selected by the calling adapter.
 
@@ -51,6 +52,29 @@ Private Function AppendC2fbSourceFileName( _
     Return -1
 End Function
 
+Private Sub SortC2fbSourceFileRange( _
+    ByRef sourceFiles As C2fbSourceFileSetModel, _
+    ByVal firstIndex As Long _
+)
+    If firstIndex < 0 OrElse sourceFiles.itemCount - firstIndex < 2 Then Exit Sub
+
+    Dim gap As Long = (sourceFiles.itemCount - firstIndex) \ 2
+    While gap > 0
+        For sourceIndex As Long = firstIndex + gap To sourceFiles.itemCount - 1
+            Dim sourceName As String = sourceFiles.names(sourceIndex)
+            Dim insertIndex As Long = sourceIndex
+            While insertIndex >= firstIndex + gap AndAlso _
+                  sourceFiles.names(insertIndex - gap) > sourceName
+                sourceFiles.names(insertIndex) = _
+                    sourceFiles.names(insertIndex - gap)
+                insertIndex -= gap
+            Wend
+            sourceFiles.names(insertIndex) = sourceName
+        Next
+        gap \= 2
+    Wend
+End Sub
+
 Private Function IsC2fbGeneratedSourceDirectory( _
     ByVal directoryName As String _
 ) As Long
@@ -75,6 +99,7 @@ Private Function AppendC2fbRecursiveSourceFiles( _
     If relativeDirectory <> "" Then _
         currentDirectory &= "/" & relativeDirectory
 
+    Dim firstFileIndex As Long = sourceFiles.itemCount
     Dim fileName As String = Dir(currentDirectory & "/*" & extension)
     While fileName <> ""
         Dim lowerName As String = LCase(fileName)
@@ -89,6 +114,7 @@ Private Function AppendC2fbRecursiveSourceFiles( _
         End If
         fileName = Dir()
     Wend
+    SortC2fbSourceFileRange(sourceFiles, firstFileIndex)
 
     Dim childDirectories As C2fbSourceFileSetModel
     Dim directoryName As String = Dir( _
@@ -105,6 +131,7 @@ Private Function AppendC2fbRecursiveSourceFiles( _
         directoryName = Dir()
     Wend
 
+    SortC2fbSourceFileRange(childDirectories, 0)
     For childIndex As Long = 0 To childDirectories.itemCount - 1
         If AppendC2fbRecursiveSourceFiles( _
             sourceFiles, sourceDirectory, childDirectories.names(childIndex), _
@@ -138,6 +165,7 @@ Private Function AppendC2fbSourceDirectoryFiles( _
             sourceFiles, sourceDirectory, "", extension, _
             excludeEngineSupport, 0)
 
+    Dim firstFileIndex As Long = sourceFiles.itemCount
     Dim fileName As String = Dir(sourceDirectory & "/*" & extension)
     While fileName <> ""
         Dim lowerName As String = LCase(fileName)
@@ -150,6 +178,7 @@ Private Function AppendC2fbSourceDirectoryFiles( _
         If AppendC2fbSourceFileName(sourceFiles, fileName) = 0 Then Return 0
         fileName = Dir()
     Wend
+    SortC2fbSourceFileRange(sourceFiles, firstFileIndex)
     Return -1
 End Function
 

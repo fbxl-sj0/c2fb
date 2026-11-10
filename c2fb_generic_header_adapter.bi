@@ -151,6 +151,15 @@ Private Sub TranslateGenericHeader( _
                 translation.genericC.policy, request.argumentList.values(argumentIndex))
         ElseIf Left(argumentText, 11) = "--type-map=" Then
             ParseGenericTypeMapArgumentInPolicy(translation.genericC.policy, Mid(argumentText, 12))
+        ElseIf argumentText = "--type-alignment" Then
+            argumentIndex += 1
+            If argumentIndex >= request.argumentList.itemCount Then _
+                ReportError("--type-alignment requires CType=Bytes")
+            ParseGenericTypeAlignmentArgumentInPolicy( _
+                translation.genericC.policy, request.argumentList.values(argumentIndex))
+        ElseIf Left(argumentText, Len("--type-alignment=")) = "--type-alignment=" Then
+            ParseGenericTypeAlignmentArgumentInPolicy( _
+                translation.genericC.policy, Mid(argumentText, Len("--type-alignment=") + 1))
         ElseIf argumentText = "--typedef-hint" OrElse _
                argumentText = "-typedefhint" Then
             argumentIndex += 1
@@ -830,13 +839,26 @@ Private Sub TranslateGenericHeader( _
         translation.genericC.header.verbosityLevel, 2, _
         "C macro preprocessing completed")
 
-    If AddGenericMacroExpansionPatternsForRestoredMacros( _
-        translation.genericC.policy, temporaryPath, macroTablePath) = 0 Then
+    Dim macroExpansionPreparationStatus As Long = _
+        AddGenericMacroExpansionPatternsForRestoredMacros( _
+            translation.genericC.policy, temporaryPath, macroTablePath)
+    If macroExpansionPreparationStatus <> 0 Then
         If FileLengthIfPresent(temporaryPath) >= 0 Then Kill temporaryPath
         If FileLengthIfPresent(macroTablePath) >= 0 Then Kill macroTablePath
         RemoveGenericMissingIncludeStubs( _
             translation.genericC.policy, missingIncludeStubDirectory)
-        ReportError("cannot reconcile preprocessor macro state")
+        Select Case macroExpansionPreparationStatus
+        Case 1
+            ReportError("cannot open preprocessed C input for macro restoration")
+        Case 2
+            ReportError("C macro directive states exceed the configured limit")
+        Case 3
+            ReportError("cannot index C macro directive state")
+        Case 4
+            ReportError("cannot open C macro table for restoration")
+        Case Else
+            ReportError("cannot reconcile preprocessor macro state")
+        End Select
     End If
 
     If translation.genericC.policy.macroExpansionPatternCount > 0 Then
@@ -854,7 +876,7 @@ Private Sub TranslateGenericHeader( _
                 Kill macroExpansionOverridesPath
             RemoveGenericMissingIncludeStubs( _
                 translation.genericC.policy, missingIncludeStubDirectory)
-            ReportError("cannot prepare selected C macro expansion")
+            ReportError("cannot expand selected C macro definitions")
         End If
     End If
 

@@ -213,7 +213,8 @@ Declare Sub RecordCBodyFieldWithTokens( _
     tokens() As String, ByVal count As Long, ByRef commonType As String, _
     ByRef commonTypeTokenCount As Long, _
     ByVal part As Long, ByVal nestedType As String, _
-    ByVal nestedTypeKind As C2fbRecordKind _
+    ByVal nestedTypeKind As C2fbRecordKind, _
+    ByVal anonymousUnionGroup As Long _
 )
 
 Private Function LookupCBodyRecordBindingInContext( _
@@ -336,7 +337,8 @@ Private Sub RecordCBodyField( _
     ByRef catalog As C2fbProjectCatalog, _
     ByVal ownerName As String, ByVal declaration As String, _
     ByVal nestedType As String = "", _
-    ByVal nestedTypeKind As C2fbRecordKind = C2FB_RECORD_KIND_NONE _
+    ByVal nestedTypeKind As C2fbRecordKind = C2FB_RECORD_KIND_NONE, _
+    ByVal anonymousUnionGroup As Long = 0 _
 )
     Dim parts() As String
     Dim partCount As Long
@@ -351,7 +353,8 @@ Private Sub RecordCBodyField( _
         Dim commonTypeTokenCount As Long = 0
         RecordCBodyFieldWithTokens( _
             translation, catalog, ownerName, text, tokens(), count, _
-            commonType, commonTypeTokenCount, part, nestedType, nestedTypeKind)
+            commonType, commonTypeTokenCount, part, nestedType, nestedTypeKind, _
+            anonymousUnionGroup)
     Next
 End Sub
 
@@ -362,13 +365,30 @@ Private Sub RecordCBodyFieldWithTokens( _
     tokens() As String, ByVal count As Long, ByRef commonType As String, _
     ByRef commonTypeTokenCount As Long, _
     ByVal part As Long, ByVal nestedType As String, _
-    ByVal nestedTypeKind As C2fbRecordKind _
+    ByVal nestedTypeKind As C2fbRecordKind, _
+    ByVal anonymousUnionGroup As Long _
 )
     If count < 2 OrElse count >= MAX_TYPE_WORDS Then Exit Sub
+    Dim anonymousEnumBody As String
+    Dim anonymousEnumStart As Long
+    Dim anonymousEnumEnd As Long
+    Dim hasAnonymousEnumSyntax As Long = GenericFindAnonymousEnumBody( _
+        declaration, anonymousEnumBody, anonymousEnumStart, anonymousEnumEnd)
+    Dim hasAnonymousEnumType As Long = _
+        GenericAnonymousEnumFieldTypeBody( _
+            translation, declaration, anonymousEnumBody)
+    If hasAnonymousEnumSyntax <> 0 AndAlso hasAnonymousEnumType = 0 Then _
+        ReportC2fbRejected(translation, ownerName, _
+            "unsupported-anonymous-enum-record-field", _
+            Left(Trim(declaration), 160))
     Dim callbackResult As C2fbCallbackTypeResultModel
-    ResolveCBodyCallbackTypeInContext( _
-        translation, catalog, tokens(), 0, count - 1, _
-        callbackResult, 0, C2FB_TYPE_MAPPING_BODY)
+    If hasAnonymousEnumType <> 0 Then
+        callbackResult.status = C2FB_CALLBACK_TYPE_NOT_CALLBACK
+    Else
+        ResolveCBodyCallbackTypeInContext( _
+            translation, catalog, tokens(), 0, count - 1, _
+            callbackResult, 0, C2FB_TYPE_MAPPING_BODY)
+    End If
     If callbackResult.status = C2FB_CALLBACK_TYPE_UNSUPPORTED Then Exit Sub
     If callbackResult.status = C2FB_CALLBACK_TYPE_CONVERTED AndAlso _
        callbackResult.callbackName <> "" Then
@@ -452,6 +472,7 @@ Private Sub RecordCBodyFieldWithTokens( _
                 sourceType &= tokens(i)
             End Select
         Next
+        If hasAnonymousEnumType <> 0 Then sourceType = "int"
         If nestedType <> "" Then sourceType = nestedType
         If isArray = 0 AndAlso pointerCount = 0 Then
             For aliasIndex As Long = 0 To translation.body.aliasCount - 1
@@ -496,10 +517,14 @@ Private Sub RecordCBodyFieldWithTokens( _
             .nestedRecordKind = nestedTypeKind
             .pointerCount = pointerCount
             .isConst = isConst
+            .volatileMask = C2fbVolatileQualifierMask( _
+                tokens(), 0, nameIndex - 1)
             .isArray = isArray
+            .isFlexibleArray = CInt(isArray <> 0 AndAlso arrayBound = "")
             .arrayBound = arrayBound
             .bitWidth = bitWidth
             .bitOffset = bitOffset
+            .anonymousUnionGroup = anonymousUnionGroup
         End With
         translation.body.recordFieldCount += 1
         IndexCBodyRecordField( _
@@ -510,14 +535,18 @@ Declare Function RecordCBodyFieldsFromModel( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
     ByVal ownerName As String, ByRef declaration As C2fbDeclarationModel, _
-    ByVal depth As Long _
+    ByVal depth As Long, ByVal anonymousUnionGroup As Long _
+) As Long
+
+Declare Function CBodyEnumDefinitionOpeningBrace( _
+    ByVal sourceText As String, ByVal bracePosition As Long _
 ) As Long
 
 Private Function RecordCBodyFieldsFromModel( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
     ByVal ownerName As String, ByRef declaration As C2fbDeclarationModel, _
-    ByVal depth As Long _
+    ByVal depth As Long, ByVal anonymousUnionGroup As Long _
 ) As Long
     If depth >= 32 OrElse declaration.recordFieldsComplete = 0 Then Return 0
     If declaration.recordFieldCount = 0 Then
@@ -534,7 +563,9 @@ Private Function RecordCBodyFieldsFromModel( _
             Dim bracketDepth As Long = 0
             Dim quoteByte As Long = 0
             Dim escaped As Long = 0
+            Dim ignoredEnumEnd As Long = 0
             For position As Long = 1 To Len(.text)
+                If position <= ignoredEnumEnd Then Continue For
                 Dim currentByte As Long = Asc(.text, position)
                 If quoteByte <> 0 Then
                     If escaped <> 0 Then
@@ -557,6 +588,13 @@ Private Function RecordCBodyFieldsFromModel( _
                     If bracketDepth > 0 Then bracketDepth -= 1
                 ElseIf currentByte = Asc("{") AndAlso _
                        parenDepth = 0 AndAlso bracketDepth = 0 Then
+                    If CBodyEnumDefinitionOpeningBrace(.text, position) <> 0 Then
+                        Dim enumEnd As Long = position
+                        If ScanSimpleExpressionGroup( _
+                            .text, enumEnd, Asc("{"), Asc("}")) = 0 Then Return 0
+                        ignoredEnumEnd = enumEnd - 1
+                        Continue For
+                    End If
                     Dim isRecord As Long
                     nestedTag = CBodyRecordTag( _
                         Left(.text, position - 1), isRecord, nestedRecordKind)
@@ -581,10 +619,18 @@ Private Function RecordCBodyFieldsFromModel( _
                 Dim nestedTail As String = Trim(Mid(.text, nestedEnd))
                 If nestedTail = "" Then
                     If nestedTag = "" Then nestedTag = ownerName
+                    Dim childAnonymousUnionGroup As Long = _
+                        anonymousUnionGroup
+                    If nestedRecordKind = C2FB_RECORD_UNION AndAlso _
+                       childAnonymousUnionGroup = 0 Then
+                        translation.body.anonymousUnionSerial += 1
+                        childAnonymousUnionGroup = _
+                            translation.body.anonymousUnionSerial
+                    End If
                     If nestedModel.recordFieldsComplete = 0 OrElse _
                        RecordCBodyFieldsFromModel( _
                            translation, catalog, nestedTag, nestedModel, _
-                           depth + 1) = 0 Then Return 0
+                           depth + 1, childAnonymousUnionGroup) = 0 Then Return 0
                 Else
                     Dim tailTokens() As String
                     Dim tailCount As Long
@@ -602,14 +648,14 @@ Private Function RecordCBodyFieldsFromModel( _
                     If nestedModel.recordFieldsComplete = 0 OrElse _
                        RecordCBodyFieldsFromModel( _
                            translation, catalog, nestedTag, nestedModel, _
-                           depth + 1) = 0 Then Return 0
+                           depth + 1, 0) = 0 Then Return 0
                     Dim nestedKeyword As String = "struct "
                     If nestedRecordKind = C2FB_RECORD_UNION Then _
                         nestedKeyword = "union "
                     RecordCBodyField( _
                         translation, catalog, ownerName, _
                         nestedKeyword & fieldName & " " & nestedTail, nestedTag, _
-                        nestedModel.recordKind)
+                        nestedModel.recordKind, anonymousUnionGroup)
                 End If
                 Continue For
             End If
@@ -618,7 +664,9 @@ Private Function RecordCBodyFieldsFromModel( _
             Dim partCount As Long
             If SplitSimpleCList(.text, parts(), partCount) = 0 OrElse _
                partCount = 0 Then
-                RecordCBodyField(translation, catalog, ownerName, .text)
+                RecordCBodyField( _
+                    translation, catalog, ownerName, .text, "", _
+                    C2FB_RECORD_KIND_NONE, anonymousUnionGroup)
                 Continue For
             End If
             Dim tokenRanges() As C2fbTokenRangeModel
@@ -632,7 +680,9 @@ Private Function RecordCBodyFieldsFromModel( _
                 sourceRangesReady = -1
             End If
             If sourceRangesReady = 0 Then
-                RecordCBodyField(translation, catalog, ownerName, .text)
+                RecordCBodyField( _
+                    translation, catalog, ownerName, .text, "", _
+                    C2FB_RECORD_KIND_NONE, anonymousUnionGroup)
                 Continue For
             End If
 
@@ -652,11 +702,27 @@ Private Function RecordCBodyFieldsFromModel( _
                     translation, catalog, ownerName, itemDeclaration, _
                     itemTokens(), itemTokenCount, commonType, _
                     commonTypeTokenCount, partIndex, "", _
-                    C2FB_RECORD_KIND_NONE)
+                    C2FB_RECORD_KIND_NONE, anonymousUnionGroup)
             Next
         End With
     Next
     Return -1
+End Function
+
+Private Function CBodyEnumDefinitionOpeningBrace( _
+    ByVal sourceText As String, ByVal bracePosition As Long _
+) As Long
+    If bracePosition <= 1 Then Return 0
+    Dim prefix As String = Trim(Left(sourceText, bracePosition - 1))
+    Dim tokens() As String
+    Dim tokenCount As Long
+    TokenizeCDeclaration(prefix, tokens(), tokenCount)
+    If tokenCount = 0 Then Return 0
+    If LCase(tokens(tokenCount - 1)) = "enum" Then Return -1
+    If tokenCount > 1 AndAlso _
+       LCase(tokens(tokenCount - 2)) = "enum" AndAlso _
+       IsIdentifierToken(tokens(tokenCount - 1)) <> 0 Then Return -1
+    Return 0
 End Function
 
 Declare Sub BuildCBodyRecordStaticInitializerBindings( _
@@ -675,6 +741,8 @@ Private Sub IndexCBodyRecordsFromDeclarations( _
     ResetC2fbStringIndexMap(translation.body.recordFreeBasicNameIndex)
     translation.body.recordBindingCount = 0
     translation.body.localRecordSerial = 0
+    translation.body.staticRecordSerial = 0
+    translation.body.anonymousUnionSerial = 0
 
     For declarationIndex As Long = 0 To translation.sourceUnit.declarationCount - 1
         With translation.sourceUnit.declarations(declarationIndex)
@@ -688,7 +756,9 @@ Private Sub IndexCBodyRecordsFromDeclarations( _
             If .recordFieldsComplete = 0 Then Continue For
             If RecordCBodyFieldsFromModel( _
                 translation, catalog, ownerName, _
-                translation.sourceUnit.declarations(declarationIndex), 0) = 0 Then Continue For
+                translation.sourceUnit.declarations(declarationIndex), 0, 0) = 0 Then
+                Continue For
+            End If
         End With
     Next
 

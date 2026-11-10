@@ -34,7 +34,10 @@ INTEGER_MACRO_LITERAL = re.compile(
 FLOAT_MACRO_LITERAL = re.compile(
     r"[+-]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|"
     r"[0-9]+[eE][+-]?[0-9]+)([fF]?)")
-C_STRING_LITERAL_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"')
+HEX_FLOAT_MACRO_LITERAL = re.compile(
+    r"[+-]?0[xX](?:[0-9A-Fa-f]+(?:\.[0-9A-Fa-f]*)?|"
+    r"\.[0-9A-Fa-f]+)[pP][+-]?[0-9]+([fF]?)")
+C_STRING_LITERAL_TOKEN = re.compile(r'(?:L)?"(?:\\.|[^"\\])*"')
 FREEBASIC_INTEGER_LITERAL = re.compile(
     r"[+-]?(?:&[hH][0-9A-Fa-f]+|&[oO][0-7]+|&[bB][01]+|"
     r"(?:0|[1-9][0-9]*))(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?")
@@ -43,11 +46,11 @@ FREEBASIC_MACRO_PARAMETER_KEYWORDS = {
     "not", "mod", "shl", "shr",
 }
 INTEGER_MACRO_EXPRESSION_TOKEN = re.compile(
-    r"\s*(<<|>>|<=|>=|==|!=|[A-Za-z_][A-Za-z_0-9]*|"
+    r"\s*(<<|>>|<=|>=|==|!=|&&|\|\||[A-Za-z_][A-Za-z_0-9]*|"
     r"0[xX][0-9A-Fa-f]+(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?|"
     r"0[0-7]*(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?|"
     r"[1-9][0-9]*(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?|"
-    r"[()+*\-&|^~!<>])")
+    r"[()+*/%?:\-&|^~!<>])")
 # Parentheses and unary chains recurse in the expression checker below.
 MAX_INTEGER_MACRO_EXPRESSION_TOKENS = 512
 C_NON_CODE_TEXT = re.compile(
@@ -190,6 +193,9 @@ def freebasic_record_layout_types(
             continue
         kind = declaration.group(1).casefold()
         name = declaration.group(2)
+        c2fb_record_layout = (
+            kind == "union" and name.casefold().startswith("_c2fb_record_")
+        )
         fields: list[str] = []
         depth = 1
         line_index += 1
@@ -202,7 +208,7 @@ def freebasic_record_layout_types(
                 depth += 1
             elif RECORD_BLOCK_END.match(line):
                 depth -= 1
-            elif depth == 1:
+            elif depth == 1 or (c2fb_record_layout and depth > 1):
                 field = BASIC_RECORD_FIELD.match(line)
                 if field is not None and field.group(1).casefold() not in {
                     existing.casefold() for existing in fields
@@ -367,8 +373,11 @@ def freebasic_noninteger_macro_probe_kind(
     text: str, name: str, c_kind: str,
 ) -> str:
     """Choose a FreeBASIC probe that respects string-value versus pointer bindings."""
-    if c_kind != "string":
+    if c_kind.startswith("wide-string"):
         return c_kind
+    if c_kind not in {"string", "string-nul"}:
+        return c_kind
+    nul_suffix = "-nul" if c_kind == "string-nul" else ""
 
     folded_name = name.casefold()
     if re.search(
@@ -376,7 +385,7 @@ def freebasic_noninteger_macro_probe_kind(
         r"[ \t]+as[ \t]+(?:const[ \t]+)?zstring[ \t]+ptr\b",
         strip_basic_comments(text), re.I | re.M,
     ):
-        return "string"
+        return "string" + nul_suffix
 
     definitions = freebasic_macro_rhs_by_name(text)
 
@@ -417,8 +426,8 @@ def freebasic_noninteger_macro_probe_kind(
         expression_is_pointer(expression, {folded_name})
         for expression in expressions
     ):
-        return "string"
-    return "string-value"
+        return "string" + nul_suffix
+    return "string-value" + nul_suffix
 
 
 def freebasic_macro_expression_is_integer(
@@ -652,23 +661,51 @@ def integer_object_macro_names(source_text: str) -> set[str]:
 
 
 def simple_c_float_macro_kind(value: str) -> str | None:
-    """Classify a direct decimal C floating literal by its default type."""
+    """Classify a direct C floating literal by its default type."""
     value = value.strip()
     while has_outer_parentheses(value):
         value = value[1:-1].strip()
     match = FLOAT_MACRO_LITERAL.fullmatch(value)
     if match is None:
+        match = HEX_FLOAT_MACRO_LITERAL.fullmatch(value)
+    if match is None:
         return None
     return "single" if match.group(1) else "double"
 
 
-def simple_c_string_macro_literal(value: str) -> bool:
-    """Accept adjacent narrow string literals without embedded NUL bytes."""
+def simple_c_string_macro_literal(value: str) -> str | None:
+    """Classify adjacent narrow or wide literals, including embedded NUL bytes."""
     value = value.strip()
     while has_outer_parentheses(value):
         value = value[1:-1].strip()
     position = 0
-    found_literal = False
+    literal_kind: str | None = None
+    while position < len(value):
+        while position < len(value) and value[position].isspace():
+            position += 1
+        if position >= len(value):
+            break
+        match = C_STRING_LITERAL_TOKEN.match(value, position)
+        if match is None:
+            return None
+        current_kind = "wide-string" if match.group(0).startswith("L") else "string"
+        if literal_kind is not None and literal_kind != current_kind:
+            return None
+        literal_kind = current_kind
+        position = match.end()
+    if literal_kind is None:
+        return None
+    if c_string_literal_has_embedded_nul(value):
+        return literal_kind + "-nul"
+    return literal_kind
+
+
+def c_string_literal_has_embedded_nul(value: str) -> bool:
+    """Detect zero-valued C escapes without confusing escaped backslashes."""
+    value = value.strip()
+    while has_outer_parentheses(value):
+        value = value[1:-1].strip()
+    position = 0
     while position < len(value):
         while position < len(value) and value[position].isspace():
             position += 1
@@ -685,20 +722,19 @@ def simple_c_string_macro_literal(value: str) -> bool:
         ):
             spelling = escape.group(0)[1:]
             if spelling.startswith("x") and int(spelling[1:], 16) == 0:
-                return False
+                return True
             if spelling.startswith("u") and int(spelling[1:], 16) == 0:
-                return False
+                return True
             if spelling.startswith("U") and int(spelling[1:], 16) == 0:
-                return False
+                return True
             if spelling[0] in "01234567" and int(spelling, 8) == 0:
-                return False
+                return True
         position = match.end()
-        found_literal = True
-    return found_literal
+    return False
 
 
 def noninteger_object_macro_kinds(source_text: str) -> dict[str, str]:
-    """Select unique unconditional direct float and narrow-string macros."""
+    """Select unique unconditional direct float and string macros."""
     definitions: dict[str, list[str | None]] = {}
     conditional_names: set[str] = set()
     conditional_depth = 0
@@ -732,8 +768,8 @@ def noninteger_object_macro_kinds(source_text: str) -> dict[str, str]:
             definitions.setdefault(name, []).append(None)
             continue
         kind = simple_c_float_macro_kind(value)
-        if kind is None and simple_c_string_macro_literal(value):
-            kind = "string"
+        if kind is None:
+            kind = simple_c_string_macro_literal(value)
         definitions.setdefault(name, []).append(kind)
 
     casefold_counts: dict[str, int] = {}
@@ -768,20 +804,24 @@ def is_safe_integer_macro_expression(value: str, parameters: set[str]) -> bool:
         position = match.end()
 
     binary_precedence = {
-        "|": 1,
-        "^": 2,
-        "&": 3,
-        "==": 4,
-        "!=": 4,
-        "<": 5,
-        ">": 5,
-        "<=": 5,
-        ">=": 5,
-        "<<": 6,
-        ">>": 6,
-        "+": 7,
-        "-": 7,
-        "*": 8,
+        "||": 1,
+        "&&": 2,
+        "|": 3,
+        "^": 4,
+        "&": 5,
+        "==": 6,
+        "!=": 6,
+        "<": 7,
+        ">": 7,
+        "<=": 7,
+        ">=": 7,
+        "<<": 8,
+        ">>": 8,
+        "+": 9,
+        "-": 9,
+        "*": 10,
+        "/": 10,
+        "%": 10,
     }
     token_index = 0
 
@@ -812,6 +852,16 @@ def is_safe_integer_macro_expression(value: str, parameters: set[str]) -> bool:
         if not parse_primary():
             return False
         while token_index < len(tokens):
+            if tokens[token_index] == "?" and minimum_precedence <= 1:
+                token_index += 1
+                if not parse_expression(1):
+                    return False
+                if token_index >= len(tokens) or tokens[token_index] != ":":
+                    return False
+                token_index += 1
+                if not parse_expression(1):
+                    return False
+                continue
             precedence = binary_precedence.get(tokens[token_index], 0)
             if precedence < minimum_precedence:
                 break
@@ -873,7 +923,7 @@ def integer_function_macro_definitions(
                 continue
         else:
             parameters = []
-        if len(parameters) > 3 or not is_safe_integer_macro_expression(
+        if len(parameters) > 4 or not is_safe_integer_macro_expression(
             body, set(parameters)
         ):
             definitions.setdefault(name, []).append(None)
@@ -1035,8 +1085,10 @@ def run_freebasic_noninteger_macro_value_probe(
     output_root: Path, tests_root: Path, fbc_command: list[str],
     preamble: list[str] | None = None,
     additional_include_directories: list[Path] | None = None,
+    string_byte_lengths: dict[str, int] | None = None,
+    wide_string_unit_lengths: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[dict[str, str] | None, str | None]:
-    """Compare floating macro bits and narrow-string bytes in FreeBASIC."""
+    """Compare floating, narrow-string, and wide-string macro values."""
     binding_name = str(binding.resolve())
     if any(character in binding_name for character in ('"', "\n", "\r", "\0")):
         return None, "binding path contains characters unsupported by the include wrapper"
@@ -1044,6 +1096,8 @@ def run_freebasic_noninteger_macro_value_probe(
     wrapper = output_root / f"macro-noninteger-values-{label}.bas"
     executable = output_root / f"macro-noninteger-values-{label}"
     lines = list(preamble or [])
+    if any(kind.startswith("wide-string") for _, _, kind in macro_expressions):
+        lines.append('#include once "crt/wchar.bi"')
     lines.append(f'#include once "{binding_name}"')
     for index, (probe_name, expression, kind) in enumerate(macro_expressions):
         value_name = f"__c2fb_audit_value_{index}"
@@ -1063,29 +1117,78 @@ def run_freebasic_noninteger_macro_value_probe(
                 f"*CPtr(ULongInt Ptr, @{value_name})",
                 f'Print "{probe_name} " & Hex({bits_name}, 16)',
             ))
-        elif kind in {"string", "string-value"}:
+        elif kind in {
+            "string", "string-value", "string-nul", "string-value-nul",
+        }:
             pointer_name = f"__c2fb_audit_string_{index}"
             length_name = f"__c2fb_audit_length_{index}"
             line_name = f"__c2fb_audit_line_{index}"
             byte_index_name = f"__c2fb_audit_byte_index_{index}"
-            if kind == "string-value":
+            if kind == "string-value-nul":
+                lines.append(
+                    f"Dim {pointer_name} As ZString Ptr = StrPtr({expression})"
+                )
+            elif kind == "string-value":
                 lines.extend((
                     f"Dim {value_name} As String = {expression}",
                     f"Dim {pointer_name} As ZString Ptr = StrPtr({value_name})",
-                    f"Dim {length_name} As Long = Len({value_name})",
                 ))
             else:
                 lines.extend((
                     f"Dim {pointer_name} As ZString Ptr = "
                     f"CPtr(ZString Ptr, {expression})",
-                    f"Dim {length_name} As Long = Len(*{pointer_name})",
                 ))
+            string_byte_length = (string_byte_lengths or {}).get(probe_name)
+            if string_byte_length is not None:
+                lines.append(
+                    f"Dim {length_name} As Long = {string_byte_length}"
+                )
+            elif kind.endswith("-nul"):
+                return None, (
+                    f"embedded-NUL string {probe_name} needs a C-derived length"
+                )
+            elif kind.startswith("string-value"):
+                lines.append(f"Dim {length_name} As Long = Len({value_name})")
+            else:
+                lines.append(f"Dim {length_name} As Long = Len(*{pointer_name})")
             lines.extend((
                 f"Dim {line_name} As String = "
                 f'"{probe_name} " & LTrim(Str({length_name}))',
                 f"For {byte_index_name} As Long = 0 To {length_name}",
                 f"    {line_name} &= \" \" & Hex( "
                 f"Cast(UByte Ptr, {pointer_name})[{byte_index_name}], 2)",
+                "Next",
+                f"Print {line_name}",
+            ))
+        elif kind in {"wide-string", "wide-string-nul"}:
+            wide_string_info = (wide_string_unit_lengths or {}).get(probe_name)
+            if wide_string_info is None:
+                return None, (
+                    f"wide string {probe_name} needs C-derived unit length and width"
+                )
+            unit_count, unit_width = wide_string_info
+            if unit_width not in {2, 4}:
+                return None, f"unsupported C wchar_t width {unit_width}"
+            pointer_name = f"__c2fb_audit_wstring_{index}"
+            line_name = f"__c2fb_audit_wstring_line_{index}"
+            unit_index_name = f"__c2fb_audit_wstring_index_{index}"
+            lines.extend((
+                f"Dim {pointer_name} As wchar_t Ptr = StrPtr({expression})",
+                f"If SizeOf(wchar_t) <> {unit_width} Then",
+                '    Print "__c2fb_wchar_width_mismatch"',
+                "    End",
+                "End If",
+                f"Dim {line_name} As String = "
+                f'"{probe_name} " & LTrim(Str({unit_count})) & " " & '
+                f'LTrim(Str({unit_width}))',
+            ))
+            for_loop_value_type = "UShort" if unit_width == 2 else "ULong"
+            for_loop_hex_width = unit_width * 2
+            lines.extend((
+                f"For {unit_index_name} As Long = 0 To {unit_count}",
+                f"    {line_name} &= \" \" & Hex( "
+                f"Cast({for_loop_value_type} Ptr, {pointer_name})"
+                f"[{unit_index_name}], {for_loop_hex_width})",
                 "Next",
                 f"Print {line_name}",
             ))
@@ -1106,6 +1209,8 @@ def run_freebasic_noninteger_macro_value_probe(
     if result.returncode != 0:
         detail = (result.stdout + result.stderr).strip()
         return None, detail[:500]
+    if "__c2fb_wchar_width_mismatch" in result.stdout:
+        return None, "C and FreeBASIC wchar_t widths differ; wide-string probe skipped"
 
     expressions_by_probe = {
         probe_name: kind for probe_name, _, kind in macro_expressions
@@ -1124,7 +1229,7 @@ def run_freebasic_noninteger_macro_value_probe(
             if len(parts) != 2 or re.fullmatch(r"[0-9A-Fa-f]{16}", parts[1]) is None:
                 return None, f"invalid Double probe result {line!r}"
             values[parts[0]] = "double:" + parts[1].upper()
-        else:
+        elif kind in {"string", "string-value", "string-nul", "string-value-nul"}:
             if len(parts) < 2 or re.fullmatch(r"[0-9]+", parts[1]) is None:
                 return None, f"invalid string probe result {line!r}"
             byte_length = int(parts[1], 10)
@@ -1137,6 +1242,23 @@ def run_freebasic_noninteger_macro_value_probe(
             values[parts[0]] = (
                 "string:" + str(byte_length) + ":" +
                 "".join(value.upper() for value in byte_values)
+            )
+        else:
+            if len(parts) < 4 or any(
+                re.fullmatch(r"[0-9]+", value) is None for value in parts[1:3]
+            ):
+                return None, f"invalid wide-string probe result {line!r}"
+            unit_count = int(parts[1], 10)
+            unit_width = int(parts[2], 10)
+            unit_values = parts[3:]
+            if unit_width not in {2, 4} or len(unit_values) != unit_count + 1 or any(
+                re.fullmatch(rf"[0-9A-Fa-f]{{{unit_width * 2}}}", value) is None
+                for value in unit_values
+            ):
+                return None, f"invalid wide-string code units {line!r}"
+            values[parts[0]] = (
+                "wide-string:" + str(unit_count) + ":" + str(unit_width) + ":" +
+                "".join(value.upper() for value in unit_values)
             )
     if len(values) != len(macro_expressions):
         return None, (
@@ -1152,7 +1274,7 @@ def run_c_noninteger_macro_value_probe(
     source_path: Path | None = None,
     compiler_options: list[str] | None = None,
 ) -> tuple[dict[str, str] | None, str | None]:
-    """Read floating and narrow-string macro values from the C compiler."""
+    """Read floating, narrow-string, and wide-string macro values from C."""
     try:
         compiler_parts = shlex.split(compiler)
     except ValueError as error:
@@ -1191,7 +1313,7 @@ def run_c_noninteger_macro_value_probe(
         executable = output_root / f"c-macro-noninteger-values-{safe_label}"
         lines = [
             "#include <limits.h>", "#include <stdint.h>",
-            "#include <stdio.h>", "#include <string.h>",
+            "#include <stdio.h>", "#include <string.h>", "#include <wchar.h>",
         ]
         if include_source:
             assert source_include is not None
@@ -1227,15 +1349,29 @@ def run_c_noninteger_macro_value_probe(
                     f'        printf("{probe_name} double %016llX\\n", (unsigned long long)bits_{index});',
                     "    }",
                 ))
-            elif kind == "string":
+            elif kind in {"string", "string-nul"}:
                 lines.extend((
                     "    {",
                     f"        const unsigned char *value_{index} = ",
                     f"            (const unsigned char *)({expression});",
-                    f"        size_t length_{index} = strlen((const char *)value_{index});",
+                    f"        size_t length_{index} = sizeof({expression}) - 1;",
                     f'        printf("{probe_name} %zu", length_{index});',
                     f"        for (size_t byte_{index} = 0; byte_{index} <= length_{index}; ++byte_{index}) {{",
                     f'            printf(" %02X", (unsigned int)value_{index}[byte_{index}]);',
+                    "        }",
+                    "        putchar('\\n');",
+                    "    }",
+                ))
+            elif kind in {"wide-string", "wide-string-nul"}:
+                lines.extend((
+                    "    {",
+                    f"        const wchar_t *value_{index} = ",
+                    f"            (const wchar_t *)({expression});",
+                    f"        size_t units_{index} = "
+                    f"sizeof({expression}) / sizeof(wchar_t) - 1;",
+                    f'        printf("{probe_name} %zu %zu", units_{index}, sizeof(wchar_t));',
+                    f"        for (size_t unit_{index} = 0; unit_{index} <= units_{index}; ++unit_{index}) {{",
+                    f'            printf(" %0*X", (int)(sizeof(wchar_t) * 2), (unsigned int)value_{index}[unit_{index}]);',
                     "        }",
                     "        putchar('\\n');",
                     "    }",
@@ -1323,7 +1459,7 @@ def run_c_noninteger_macro_value_probe(
                re.fullmatch(r"[0-9A-Fa-f]{16}", parts[2]) is None:
                 return None, f"invalid C Double probe result {line!r}"
             values[parts[0]] = "double:" + parts[2].upper()
-        else:
+        elif kind in {"string", "string-nul"}:
             if len(parts) < 2 or re.fullmatch(r"[0-9]+", parts[1]) is None:
                 return None, f"invalid C string probe result {line!r}"
             byte_length = int(parts[1], 10)
@@ -1337,6 +1473,25 @@ def run_c_noninteger_macro_value_probe(
                 "string:" + str(byte_length) + ":" +
                 "".join(value.upper() for value in byte_values)
             )
+        elif kind in {"wide-string", "wide-string-nul"}:
+            if len(parts) < 3 or any(
+                re.fullmatch(r"[0-9]+", value) is None for value in parts[1:3]
+            ):
+                return None, f"invalid C wide-string probe result {line!r}"
+            unit_count = int(parts[1], 10)
+            unit_width = int(parts[2], 10)
+            unit_values = parts[3:]
+            if unit_width not in {2, 4} or len(unit_values) != unit_count + 1 or any(
+                re.fullmatch(rf"[0-9A-Fa-f]{{{unit_width * 2}}}", value) is None
+                for value in unit_values
+            ):
+                return None, f"invalid C wide-string code units {line!r}"
+            values[parts[0]] = (
+                "wide-string:" + str(unit_count) + ":" + str(unit_width) + ":" +
+                "".join(value.upper() for value in unit_values)
+            )
+        else:
+            return None, f"unsupported C noninteger macro kind {kind!r}"
     if len(values) != len(macro_expressions):
         return None, (
             f"C probe printed {len(values)} values for "
@@ -2460,6 +2615,71 @@ def run_c_macro_value_probe(
         wrapper, executable, macro_expressions, compiler_parts, cpp_mode)
 
 
+def run_c_macro_value_probe_with_isolation(
+    macro_dump: str, source_macro_names: set[str],
+    macro_expressions: list[tuple[str, str]], label: str,
+    output_root: Path, compiler: str, cpp_mode: bool,
+    source_path: Path | None = None,
+    compiler_options: list[str] | None = None,
+) -> tuple[dict[str, int], list[tuple[str, str]]]:
+    """Keep one invalid C macro from hiding other usable integer values."""
+    values, error = run_c_macro_value_probe(
+        macro_dump, source_macro_names, macro_expressions, label,
+        output_root, compiler, cpp_mode, source_path, compiler_options,
+    )
+    if values is not None:
+        return values, []
+
+    if source_path is not None:
+        try:
+            source_text = source_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            source_text = ""
+        if re.search(r"\b(?:push_macro|pop_macro)\b", source_text):
+            return {}, [("", error or "stateful macro source probe failed")]
+        if re.search(
+            r"\b(?:__LINE__|__FILE__|__COUNTER__|__BASE_FILE__)\b",
+            "\n".join(expression for _, expression in macro_expressions),
+        ):
+            return {}, [("", error or "source-location macro probe failed")]
+
+    isolated_values: dict[str, int] = {}
+    skipped: list[tuple[str, str]] = []
+    attempt_count = 0
+    maximum_attempts = 128
+
+    def probe_subset(expressions: list[tuple[str, str]]) -> None:
+        nonlocal attempt_count
+        if not expressions:
+            return
+        if attempt_count >= maximum_attempts:
+            skipped.extend((
+                name, "C macro value isolation reached its probe limit"
+            ) for name, _ in expressions)
+            return
+
+        attempt_count += 1
+        subset_names = {name for _, name in expressions}
+        subset_values, subset_error = run_c_macro_value_probe(
+            macro_dump, subset_names, expressions,
+            f"{label}-isolated-{attempt_count:03d}",
+            output_root, compiler, cpp_mode, None, compiler_options,
+        )
+        if subset_values is not None:
+            isolated_values.update(subset_values)
+            return
+        if len(expressions) == 1:
+            skipped.append((expressions[0][0], subset_error or "C probe failed"))
+            return
+
+        middle = len(expressions) // 2
+        probe_subset(expressions[:middle])
+        probe_subset(expressions[middle:])
+
+    probe_subset(macro_expressions)
+    return isolated_values, skipped
+
+
 def freebasic_macro_value_bits(value: str) -> int | None:
     """Normalize a FreeBASIC decimal integer result to the C probe's 64 bits."""
     value = value.strip()
@@ -3276,7 +3496,7 @@ def fbfrog_fixture_uses_cpp(source: Path, tests_root: Path) -> bool:
         relative_parts = source.relative_to(tests_root).parts
     except ValueError:
         relative_parts = source.parts
-    if any(part.casefold() == "cpp" for part in relative_parts[:-1]):
+    if any(part.casefold() in {"cpp", "cxx"} for part in relative_parts[:-1]):
         return True
     cpp_suffixes = {".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"}
     if source.suffix.casefold() in cpp_suffixes:
@@ -3543,6 +3763,16 @@ def c2fb_compile_failures_by_baseline_status(
     return compilable, noncompilable, unchecked
 
 
+def compile_failures_for_kind(
+    compile_records: list[tuple[str, str, bool, str]], kind: str
+) -> list[tuple[str, str, bool, str]]:
+    """Return failed compile records for one named output kind."""
+    return [
+        record for record in compile_records
+        if record[1] == kind and not record[2]
+    ]
+
+
 def macro_value_mismatches_not_explained_by_source(
     fbfrog_mismatches: list[tuple[str, str, str, str, str]],
     fbfrog_source_divergences: list[tuple[str, str, str, int, int]],
@@ -3563,6 +3793,27 @@ def macro_value_mismatches_not_explained_by_source(
         if (mismatch[0], mismatch[1], mismatch[2]) not in fbfrog_divergence_keys
         or (mismatch[0], mismatch[1], mismatch[2]) in c2fb_mismatch_keys
     ]
+
+
+def fbc_source_include_directory(fbc_command: list[str]) -> Path | None:
+    executable_name = fbc_command[0]
+    executable_path = shutil.which(executable_name)
+    if executable_path is None:
+        path = Path(executable_name)
+        if not path.is_file():
+            return None
+        executable_path = str(path.resolve())
+
+    executable = Path(executable_path).resolve()
+    candidates = (
+        executable.parent.parent / "inc",
+        executable.parent / "inc",
+    )
+    for directory in candidates:
+        if (directory / "crt" / "stddef.bi").is_file() and \
+           (directory / "fbc-int" / "fbcall.bi").is_file():
+            return directory
+    return None
 
 
 def audit(args: argparse.Namespace) -> int:
@@ -3633,6 +3884,19 @@ def audit(args: argparse.Namespace) -> int:
             raise SystemExit(f"invalid FreeBASIC compiler command: {error}") from error
         if not fbc_command:
             raise SystemExit("empty FreeBASIC compiler command")
+        include_directories = [
+            Path(path).resolve() for path in args.fbc_include_directories
+        ]
+        if not include_directories:
+            inferred_directory = fbc_source_include_directory(fbc_command)
+            if inferred_directory is not None:
+                include_directories.append(inferred_directory)
+        for directory in include_directories:
+            if not directory.is_dir():
+                raise SystemExit(
+                    f"FreeBASIC include directory does not exist: {directory}"
+                )
+            fbc_command.extend(("-i", str(directory)))
 
     def compile_output(
         binding_path: Path, fixture_name: str, kind: str,
@@ -3788,6 +4052,52 @@ def audit(args: argparse.Namespace) -> int:
             noninteger_macro_value_skips.append((fixture_name, reason))
             return
 
+        c_values: dict[str, str] | None = None
+        c_error: str | None = None
+        string_byte_lengths: dict[str, int] = {}
+        wide_string_unit_lengths: dict[str, tuple[int, int]] = {}
+        if c_source is not None and c_compiler is not None:
+            c_macro_dump = source_text_override
+            if c_macro_dump is None:
+                c_macro_dump, c_preprocessing_error = preprocess_profile_macros(
+                    c_source, c_compiler, c_compiler_options or [], c_cpp_mode)
+                if c_preprocessing_error is not None and not c_macro_dump:
+                    c_error = c_preprocessing_error
+            if c_error is None:
+                c_values, c_error = run_c_noninteger_macro_value_probe(
+                    c_macro_dump, c_expressions,
+                    f"{compile_index:04d}",
+                    output_root, c_compiler, c_cpp_mode,
+                    c_source, c_compiler_options,
+                )
+            if c_values is not None:
+                for probe_name, _, kind in c_expressions:
+                    if kind not in {"string", "string-nul"}:
+                        if kind.startswith("wide-string"):
+                            result = re.match(
+                                r"^wide-string:([0-9]+):([0-9]+):",
+                                c_values.get(probe_name, ""),
+                            )
+                            if result is not None:
+                                wide_string_unit_lengths[probe_name] = (
+                                    int(result.group(1)), int(result.group(2)))
+                        continue
+                    result = re.match(
+                        r"^string:([0-9]+):", c_values.get(probe_name, ""))
+                    if result is not None:
+                        string_byte_lengths[probe_name] = int(result.group(1))
+
+        needs_c_string_lengths = any(
+            kind in {"string-nul", "wide-string", "wide-string-nul"}
+            for _, _, kind in c_expressions
+        )
+        if needs_c_string_lengths and c_values is None:
+            noninteger_macro_value_skips.append((
+                fixture_name,
+                "NUL or wide strings need a successful C length probe",
+            ))
+            return
+
         baseline_probe_binding = output_root / (
             f"macro-noninteger-values-{compile_index:04d}-fbfrog.bi"
         )
@@ -3814,9 +4124,13 @@ def audit(args: argparse.Namespace) -> int:
             baseline_probe_binding, baseline_expressions,
             f"{probe_label}-fbfrog",
             output_root, tests_root, fbc_command, fbc_preamble,
-            [baseline_path.parent],
+            [baseline_path.parent], string_byte_lengths,
+            wide_string_unit_lengths,
         )
         if baseline_error is not None:
+            if "wchar_t widths differ" in baseline_error:
+                noninteger_macro_value_skips.append((fixture_name, baseline_error))
+                return
             profile_text = f" for {profile_label}" if profile_label else ""
             noninteger_macro_value_skips.append((
                 fixture_name,
@@ -3828,9 +4142,13 @@ def audit(args: argparse.Namespace) -> int:
             generated_probe_binding, generated_expressions,
             f"{probe_label}-c2fb",
             output_root, tests_root, fbc_command, fbc_preamble,
-            [generated_path.parent],
+            [generated_path.parent], string_byte_lengths,
+            wide_string_unit_lengths,
         )
         if generated_error is not None:
+            if "wchar_t widths differ" in generated_error:
+                noninteger_macro_value_skips.append((fixture_name, generated_error))
+                return
             noninteger_macro_value_errors.append((
                 fixture_name, "C2FB output", generated_error))
             return
@@ -3849,22 +4167,6 @@ def audit(args: argparse.Namespace) -> int:
 
         if c_source is None or c_compiler is None:
             return
-        c_macro_dump = source_text_override
-        if c_macro_dump is None:
-            c_macro_dump, c_preprocessing_error = preprocess_profile_macros(
-                c_source, c_compiler, c_compiler_options or [], c_cpp_mode)
-            if c_preprocessing_error is not None and not c_macro_dump:
-                c_source_noninteger_macro_probe_skips.append((
-                    fixture_name, c_preprocessing_error))
-                return
-            # A missing macro-expanded include can fail -E after -dM has
-            # already emitted the direct definitions needed for this probe.
-        c_values, c_error = run_c_noninteger_macro_value_probe(
-            c_macro_dump, c_expressions,
-            probe_label,
-            output_root, c_compiler, c_cpp_mode,
-            c_source, c_compiler_options,
-        )
         if c_error is not None:
             c_source_noninteger_macro_probe_skips.append((fixture_name, c_error))
             return
@@ -4119,19 +4421,22 @@ def audit(args: argparse.Namespace) -> int:
                 return
         c_source_names = set(SOURCE_DEFINE.findall(c_macro_dump)) \
             .intersection(source_names)
-        c_values, c_error = run_c_macro_value_probe(
+        c_values, c_probe_skips = run_c_macro_value_probe_with_isolation(
             c_macro_dump, c_source_names, c_expressions,
             f"{compile_index:04d}-{profile_label or 'direct'}",
             output_root, c_compiler, c_cpp_mode,
             c_source, c_compiler_options,
         )
-        if c_error is not None:
-            c_source_macro_probe_skips.append((fixture_name, c_error))
+        for macro_name, reason in c_probe_skips:
+            label = f"{macro_name}: " if macro_name else ""
+            c_source_macro_probe_skips.append((fixture_name, label + reason))
+        if not c_values:
             return
-        assert c_values is not None
         c_source_macro_probe_count += 1
-        c_source_macro_value_count += len(c_expressions)
+        c_source_macro_value_count += len(c_values)
         for value_name, _ in baseline_expressions:
+            if value_name not in c_values:
+                continue
             source_value = c_values[value_name]
             baseline_value = freebasic_macro_value_bits(
                 baseline_probe[value_name])
@@ -5150,6 +5455,8 @@ def audit(args: argparse.Namespace) -> int:
         baseline_results = [
             record for record in compile_records if record[1] == "fbfrog baseline"
         ]
+        baseline_compile_failures = compile_failures_for_kind(
+            compile_records, "fbfrog baseline")
         c2fb_results = [
             record for record in compile_records if record[1] != "fbfrog baseline"
         ]
@@ -5169,6 +5476,10 @@ def audit(args: argparse.Namespace) -> int:
         print(
             "FBC-compilable fbfrog baselines: "
             f"{sum(record[2] for record in baseline_results)}/{len(baseline_results)}"
+        )
+        print(
+            "FBFrog baseline compile failures: "
+            f"{len(baseline_compile_failures)}/{len(baseline_results)}"
         )
         print(
             "FBC-compilable C2FB header outputs: "
@@ -5209,6 +5520,8 @@ def audit(args: argparse.Namespace) -> int:
         for fixture, kind, _, detail in c2fb_valid_baseline_failures[:failure_limit]:
             print(f"FBC failure {fixture} ({kind}): {detail}")
         if args.report_all_compile_failures:
+            for fixture, _, _, detail in baseline_compile_failures:
+                print(f"FBFrog FBC failure {fixture}: {detail}")
             _, noncompilable_baseline_failures, unchecked_baseline_failures = \
                 c2fb_compile_failures_by_baseline_status(
                     compile_records, baseline_compile_status)
@@ -5250,6 +5563,8 @@ def audit(args: argparse.Namespace) -> int:
         record_layout_c2fb_mismatches or record_layout_skips
     ):
         return 1
+    if args.fail_on_c2fb_layout_mismatch and record_layout_c2fb_mismatches:
+        return 1
     return 0
 
 
@@ -5259,6 +5574,14 @@ def main() -> int:
     parser.add_argument("--fbfrog-tests", type=Path, required=True)
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--fbc", default="fbc")
+    parser.add_argument(
+        "--fbc-include-directory", dest="fbc_include_directories",
+        action="append", default=[], metavar="DIR",
+        help=(
+            "add a FreeBASIC include directory when compiling bindings; "
+            "source checkouts are detected automatically"
+        ),
+    )
     parser.add_argument("--prefix", default="c2fb_")
     parser.add_argument(
         "--fixture-pattern", action="append", default=[], metavar="GLOB",
@@ -5282,8 +5605,18 @@ def main() -> int:
         help="compare record sizes and addressable field offsets against C",
     )
     parser.add_argument(
+        "--fail-on-c2fb-layout-mismatch", action="store_true",
+        help=(
+            "return failure when a measured C2FB record layout differs from C; "
+            "unavailable probes remain reported as skips"
+        ),
+    )
+    parser.add_argument(
         "--report-all-compile-failures", action="store_true",
-        help="also report C2FB compile failures when the fbfrog baseline fails",
+        help=(
+            "report every FBFrog baseline and C2FB compile failure, including "
+            "failures on non-compilable baselines"
+        ),
     )
     parser.add_argument(
         "--scope", choices=("macros", "declarations"), default="macros",
@@ -5306,6 +5639,10 @@ def main() -> int:
         parser.error("--compare-record-layouts requires --compile-bindings")
     if args.compare_record_layouts and args.scope != "declarations":
         parser.error("--compare-record-layouts requires --scope declarations")
+    if args.fail_on_c2fb_layout_mismatch and not args.compare_record_layouts:
+        parser.error("--fail-on-c2fb-layout-mismatch requires --compare-record-layouts")
+    if args.fbc_include_directories and not args.compile_bindings:
+        parser.error("--fbc-include-directory requires --compile-bindings")
     if args.fixture_pattern and not any(
         fbfrog_fixture_matches(path.relative_to(args.fbfrog_tests.resolve()).as_posix(), args.fixture_pattern)
         for path in args.fbfrog_tests.resolve().rglob("*.h")

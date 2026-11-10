@@ -259,7 +259,7 @@ Private Function BuildGenericMacroExpansionWorkItems( _
         Dim definition As C2fbMacroDefinitionModel
         If ParseC2fbMacroDirective(Trim(lineText), definition) = 0 OrElse _
            definition.directive <> "define" Then Continue While
-        If definitionCount >= MAX_FUNCTIONS Then
+        If definitionCount >= MAX_GENERIC_HEADER_MACROS Then
             CloseC2fbTextFileLineReader(reader)
             Return 0
         End If

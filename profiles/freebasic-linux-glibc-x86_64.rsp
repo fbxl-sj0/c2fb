@@ -18,6 +18,7 @@
 --type-map=__syscall_slong_t=CLong
 --type-map=lldiv_t=lldiv_t
 --type-map=ssize_t=ssize_t
+--type-map=size_t=CULong
 --type-map=pthread_t=CULong
 --type-map=FILE=FILE
 --type-map=pthread_mutex_t=pthread_mutex_t

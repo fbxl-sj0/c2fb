@@ -88,8 +88,9 @@ Private Type SimpleArrayBoundParser
     position As Long
 End Type
 
-' Expanded C macros nest several precedence levels around one expression.
-Private Const MAX_SIMPLE_ARRAY_BOUND_DEPTH As Long = 128
+' Base64 lookup macros expand into 64 nested ternaries. Each branch passes
+' through the expression-precedence readers before reaching the next one.
+Private Const MAX_SIMPLE_ARRAY_BOUND_DEPTH As Long = 1024
 
 Private Function SimpleDigitValue(ByVal c As Long) As Long
     If c >= Asc("0") AndAlso c <= Asc("9") Then Return c - Asc("0")
@@ -463,6 +464,17 @@ Private Function ReadSimpleArrayBoundLiteral( _
 ) As Long
     SkipCSpaces(parser.sourceText, parser.position)
     If parser.position > Len(parser.sourceText) Then Return 0
+
+    If Asc(parser.sourceText, parser.position) = Asc("'") Then
+        Dim characterPosition As Long = parser.position
+        Dim characterValue As Long
+        If DecodeCCharacterConstant( _
+            parser.sourceText, characterPosition, characterValue) = 0 Then _
+            Return 0
+        parser.position = characterPosition
+        value = characterValue
+        Return -1
+    End If
 
     Dim radix As ULongInt = 10
     If LCase(Mid(parser.sourceText, parser.position, 2)) = "0x" Then
@@ -982,11 +994,37 @@ Private Function SplitSimpleCList( _
     Return CInt(parenDepth = 0 AndAlso bracketDepth = 0 AndAlso braceDepth = 0 AndAlso quoteByte = 0)
 End Function
 
+Private Function UnwrapSimpleCScalarArrayInitializer( _
+    ByVal sourceText As String, ByRef scalarText As String _
+) As Long
+    sourceText = Trim(sourceText)
+    scalarText = ""
+    While Left(sourceText, 1) = "{" AndAlso Right(sourceText, 1) = "}"
+        Dim groupEndPosition As Long = 1
+        If ScanSimpleExpressionGroup( _
+            sourceText, groupEndPosition, Asc("{"), Asc("}")) = 0 OrElse _
+           Trim(Mid(sourceText, groupEndPosition)) <> "" Then Return 0
+
+        Dim groupBody As String = Trim(Mid( _
+            sourceText, 2, groupEndPosition - 3))
+        Dim parts() As String
+        Dim partCount As Long
+        If SplitSimpleCList(groupBody, parts(), partCount, -1) = 0 OrElse _
+           partCount <> 1 Then Return 0
+        sourceText = Trim(parts(0))
+    Wend
+
+    If sourceText = "" Then Return 0
+    scalarText = sourceText
+    Return -1
+End Function
+
 Private Function FlattenSimpleCArrayInitializer( _
     ByVal initializerText As String, dimensions() As Long, _
     ByVal dimensionCount As Long, ByVal currentDimension As Long, _
     values() As String, ByRef valueCount As Long, _
-    ByVal maximumValueCount As Long _
+    ByVal maximumValueCount As Long, _
+    ByVal preserveLeafAggregateBraces As Long _
 ) As Long
     initializerText = Trim(initializerText)
     If dimensionCount < 1 OrElse currentDimension < 0 OrElse _
@@ -1012,38 +1050,60 @@ Private Function FlattenSimpleCArrayInitializer( _
        valueCount > maximumValueCount - elementCapacity Then Return 0
 
     Dim firstValue As Long = valueCount
-    Dim groupedCount As Long = 0
     For partIndex As Long = 0 To partCount - 1
         Dim partText As String = Trim(parts(partIndex))
         If partText = "" Then Return 0
+
         Dim isGroupedValue As Long = CInt( _
             Left(partText, 1) = "{" AndAlso Right(partText, 1) = "}")
-        If partIndex = 0 Then
-            groupedCount = isGroupedValue
-        ElseIf CInt(groupedCount <> 0) <> isGroupedValue Then
-            ' Mixed brace elision changes C's subaggregate selection rules.
-            ' Keep this lowering narrow until those rules are modelled directly.
-            Return 0
+        If isGroupedValue = 0 Then
+            If valueCount - firstValue >= elementCapacity OrElse _
+               valueCount >= maximumValueCount Then Return 0
+            values(valueCount) = partText
+            valueCount += 1
+            Continue For
+        End If
+
+        Dim groupDimension As Long = dimensionCount
+        Dim localOffset As LongInt = valueCount - firstValue
+        For candidateDimension As Long = currentDimension To dimensionCount - 2
+            Dim subaggregateCapacity As LongInt = 1
+            For sizeIndex As Long = candidateDimension + 1 To dimensionCount - 1
+                subaggregateCapacity *= dimensions(sizeIndex)
+            Next
+            If localOffset Mod subaggregateCapacity = 0 Then
+                groupDimension = candidateDimension + 1
+                Exit For
+            End If
+        Next
+
+        If groupDimension < dimensionCount Then
+            Dim groupCapacity As LongInt = 1
+            For sizeIndex As Long = groupDimension To dimensionCount - 1
+                groupCapacity *= dimensions(sizeIndex)
+            Next
+            If localOffset > elementCapacity - groupCapacity Then Return 0
+            If FlattenSimpleCArrayInitializer( _
+                partText, dimensions(), dimensionCount, groupDimension, _
+                values(), valueCount, maximumValueCount, _
+                preserveLeafAggregateBraces) = 0 Then Return 0
+        ElseIf preserveLeafAggregateBraces <> 0 Then
+            ' Record elements consume braces as aggregate initializers; scalar
+            ' array elements instead unwrap a single scalar value.
+            If localOffset >= elementCapacity OrElse _
+               valueCount >= maximumValueCount Then Return 0
+            values(valueCount) = partText
+            valueCount += 1
+        Else
+            Dim scalarText As String
+            If UnwrapSimpleCScalarArrayInitializer( _
+                partText, scalarText) = 0 OrElse _
+               localOffset >= elementCapacity OrElse _
+               valueCount >= maximumValueCount Then Return 0
+            values(valueCount) = scalarText
+            valueCount += 1
         End If
     Next
-
-    If groupedCount <> 0 Then
-        If currentDimension + 1 >= dimensionCount OrElse _
-           partCount > dimensions(currentDimension) Then Return 0
-        For partIndex As Long = 0 To partCount - 1
-            If FlattenSimpleCArrayInitializer( _
-                parts(partIndex), dimensions(), dimensionCount, _
-                currentDimension + 1, values(), valueCount, _
-                maximumValueCount) = 0 Then Return 0
-        Next
-    Else
-        If partCount > elementCapacity Then Return 0
-        For partIndex As Long = 0 To partCount - 1
-            If valueCount >= maximumValueCount Then Return 0
-            values(valueCount) = Trim(parts(partIndex))
-            valueCount += 1
-        Next
-    End If
 
     While valueCount < firstValue + elementCapacity
         If valueCount >= maximumValueCount Then Return 0

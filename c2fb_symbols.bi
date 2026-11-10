@@ -445,6 +445,7 @@ Private Function CBodyExternalArrayInitializerCount( _
 End Function
 
 Private Function CBodyExternalArrayInitializerCountFromText( _
+    ByRef translation As C2fbTranslationContext, _
     tokens() As String, ByVal tokenCount As Long, _
     ByVal firstToken As Long, ByVal sourceInitializer As String, _
     ByRef arrayCount As Long _
@@ -455,7 +456,27 @@ Private Function CBodyExternalArrayInitializerCountFromText( _
     If SplitGenericStaticInitializerList( _
         sourceInitializer, sourceValues(), sourceValueCount) <> 0 AndAlso _
        sourceValueCount > 0 Then
-        arrayCount = sourceValueCount
+        Dim nextIndex As Long = 0
+        Dim maximumIndex As Long = -1
+        For valueIndex As Long = 0 To sourceValueCount - 1
+            Dim firstIndex As Long
+            Dim lastIndex As Long
+            Dim elementText As String
+            Dim designatorStatus As Long = ParseGenericArrayInitializerDesignator( _
+                translation, sourceValues(valueIndex), firstIndex, lastIndex, _
+                elementText)
+            If designatorStatus < 0 Then Return 0
+            If designatorStatus = 0 Then
+                firstIndex = nextIndex
+                lastIndex = firstIndex
+            End If
+            If firstIndex < 0 OrElse lastIndex < firstIndex OrElse _
+               lastIndex >= MAX_GENERIC_ARRAY_COUNT Then Return 0
+            If lastIndex > maximumIndex Then maximumIndex = lastIndex
+            nextIndex = lastIndex + 1
+        Next
+        If maximumIndex < 0 Then Return 0
+        arrayCount = maximumIndex + 1
         Return -1
     End If
     ' Fall back to tokens for initializer forms outside the static-list parser.
@@ -599,7 +620,7 @@ Private Function CBodyFixedExternalArrayDimensions( _
                 position < tokenCount AndAlso tokens(position) = "[")
             If hasInnerDimensions <> 0 Then
                 If CBodyExternalArrayInitializerCountFromText( _
-                    tokens(), tokenCount, position, sourceInitializer, _
+                    translation, tokens(), tokenCount, position, sourceInitializer, _
                     arrayCount) = 0 OrElse _
                    arrayCount < 1 OrElse _
                    arrayCount > MAX_GENERIC_ARRAY_COUNT Then Return 0
@@ -616,7 +637,7 @@ Private Function CBodyFixedExternalArrayDimensions( _
                 If stringValueCount >= MAX_GENERIC_ARRAY_COUNT Then Return 0
                 arrayCount = stringValueCount + 1
             ElseIf CBodyExternalArrayInitializerCountFromText( _
-                tokens(), tokenCount, position, sourceInitializer, _
+                translation, tokens(), tokenCount, position, sourceInitializer, _
                 arrayCount) = 0 Then
                 Return 0
             End If
@@ -945,7 +966,7 @@ Private Function TranslateCBodyStaticCallbackArrayInitializer( _
     If Trim(sourceText) <> "" Then
         If FlattenSimpleCArrayInitializer( _
             sourceText, dimensions(), arrayRank, 0, sourceValues(), _
-            sourceValueCount, arrayCount) = 0 OrElse _
+            sourceValueCount, arrayCount, 0) = 0 OrElse _
            sourceValueCount <> arrayCount Then Return 0
     End If
 
@@ -1014,6 +1035,19 @@ Private Function TranslateCBodyStaticRecordArrayInitializer( _
     Return -1
 End Function
 
+Private Function CBodyObjectVolatileMask( _
+    itemTokens() As String, ByVal itemTokenCount As Long, _
+    ByVal commonTypeTokenCount As Long, ByVal sourceName As String _
+) As Long
+    For tokenIndex As Long = commonTypeTokenCount To itemTokenCount - 1
+        If itemTokens(tokenIndex) = sourceName Then
+            Return C2fbVolatileQualifierMask( _
+                itemTokens(), 0, tokenIndex - 1)
+        End If
+    Next
+    Return 0
+End Function
+
 Private Sub RecordCBodyExternalObjectInContext( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -1026,13 +1060,12 @@ Private Sub RecordCBodyExternalObjectInContext( _
     ByVal isUnsizedArray As Long = 0, _
     ByVal arrayRank As Long = 0, _
     ByVal arrayDimensions As String = "", _
-    ByVal isDefinition As Long = 0 _
+    ByVal isDefinition As Long = 0, _
+    ByVal pointerCount As Long = 0, _
+    ByVal volatileMask As Long = 0 _
 )
     If initializerText <> "" Then
-        Dim constantInitializer As String
-        If NormalizeGenericStaticSingleValueHelperCalls( _
-            initializerText, constantInitializer) <> 0 Then _
-            initializerText = constantInitializer
+        NormalizeGenericStaticInitializerValue(initializerText)
     End If
 
     For existingIndex As Long = 0 To translation.body.externalObjectCount - 1
@@ -1041,6 +1074,8 @@ Private Sub RecordCBodyExternalObjectInContext( _
                 If .cName <> cName OrElse .freeBasicType <> freeBasicType OrElse _
                    .isArray <> isArray OrElse _
                    .isConst <> isConst OrElse .isStatic <> isStatic OrElse _
+                   .pointerCount <> pointerCount OrElse _
+                   .volatileMask <> volatileMask OrElse _
                    .isReused <> isReused Then
                     .isAmbiguous = -1
                 ElseIf .isDefinition <> 0 AndAlso isDefinition <> 0 AndAlso _
@@ -1100,6 +1135,8 @@ Private Sub RecordCBodyExternalObjectInContext( _
         .storageName = storageName
         .freeBasicType = freeBasicType
         .initializerText = initializerText
+        .pointerCount = pointerCount
+        .volatileMask = volatileMask
         .arrayCount = arrayCount
         .arrayRank = arrayRank
         .arrayDimensions = arrayDimensions
@@ -1130,7 +1167,7 @@ Private Function TranslateCBodyMultidimensionalStaticArrayInitializer( _
     Dim valueCount As Long = 0
     If FlattenSimpleCArrayInitializer( _
         sourceText, dimensions(), arrayRank, 0, values(), valueCount, _
-        arrayCount) = 0 OrElse valueCount <> arrayCount Then Return 0
+        arrayCount, 0) = 0 OrElse valueCount <> arrayCount Then Return 0
 
     Dim translatedValues As String
     For valueIndex As Long = 0 To valueCount - 1
@@ -1140,7 +1177,7 @@ Private Function TranslateCBodyMultidimensionalStaticArrayInitializer( _
         Dim translatedValue As String
         If TranslateGenericModuleStaticInitializer( _
             translation, sourceValue, freeBasicType, 0, isPointerLike, _
-            0, 0, 0, 0, scalarArrayCount, translatedValue) = 0 Then Return 0
+            0, 0, 0, 0, scalarArrayCount, translatedValue, "") = 0 Then Return 0
         If valueIndex > 0 Then translatedValues &= ", "
         translatedValues &= translatedValue
     Next
@@ -1170,6 +1207,8 @@ Private Function CBodyReturnType( _
 ) As String
     Dim lookupName As String = CBodyBuiltinCallTarget(procedureName)
     If lookupName = "" Then lookupName = procedureName
+    If LCase(procedureName) = "abs" OrElse LCase(procedureName) = "abs_" Then _
+        Print "CBodyCallName abs: "; procedureName; " lookup="; lookupName
     Dim index As Long = CBodyProcedureIndex(translation, lookupName)
     If index >= 0 AndAlso translation.symbolTable.symbols(index).ambiguous = 0 AndAlso _
        translation.symbolTable.symbols(index).body.isAmbiguous = 0 Then _
@@ -1491,6 +1530,50 @@ Private Sub RecordCBodyRecordTypedefAlias( _
     translation.body.aliasCount += 1
 End Sub
 
+Private Function CBodyParameterHasEnumSpecifier( _
+    tokens() As String, ByVal startToken As Long, ByVal endToken As Long _
+) As Long
+    If startToken < 0 OrElse endToken < startToken Then Return 0
+    For tokenIndex As Long = startToken To endToken
+        If tokens(tokenIndex) = "enum" Then Return -1
+    Next
+    Return 0
+End Function
+
+Private Function CBodyResolveUnnamedEnumParameter( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef catalog As C2fbProjectCatalog, tokens() As String, _
+    ByVal startToken As Long, ByVal endToken As Long, _
+    ByVal argumentNumber As Long, _
+    ByRef result As C2fbParameterConversionResultModel _
+) As Long
+    If CBodyParameterHasEnumSpecifier( _
+        tokens(), startToken, endToken) = 0 Then Return 0
+
+    ' This fallback only handles scalar and pointer enum types. Function
+    ' pointers and array declarators need their dedicated parameter lowering.
+    For tokenIndex As Long = startToken To endToken
+        If tokens(tokenIndex) = "(" OrElse tokens(tokenIndex) = "[" Then _
+            Return 0
+    Next
+
+    Dim resolvedType As C2fbResolvedTypeModel
+    ResolveC2fbTypeModel( _
+        translation, catalog, tokens(), startToken, endToken, resolvedType, _
+        C2FB_POINTER_MAPPING_PRESERVE, C2FB_TYPE_MAPPING_BODY)
+    If resolvedType.status <> C2FB_TYPE_RESOLUTION_RESOLVED Then Return 0
+
+    result.status = C2FB_PARAMETER_CONVERSION_CONVERTED
+    result.sourceName = "arg" & Trim(Str(argumentNumber))
+    result.argumentName = result.sourceName
+    result.freeBasicType = resolvedType.freeBasicType
+    result.freeBasicDeclaration = "ByVal " & result.sourceName & " As " & _
+        resolvedType.freeBasicType
+    result.defaultValue = ""
+    result.isByRef = 0
+    Return -1
+End Function
+
 Private Sub RecordCBodyProcedure( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -1509,6 +1592,9 @@ Private Sub RecordCBodyProcedure( _
         declaration.functionDeclaration
     Dim procedureName As String = declaration.sourceName
     Dim linkName As String = declaration.linkName
+    Dim callingConvention As String = CFunctionCallingConvention( _
+        declaration.text, procedureName, C2FB_TYPE_MAPPING_GENERIC_HEADER)
+    Dim isNoReturn As Long = declaration.isNoReturn
     Dim opening As Long = functionDeclaration.declarator.firstFunctionOpenToken
     Dim declaratorStart As Long = functionDeclaration.declaratorStartToken
     Dim bindingOrder As String = functionDeclaration.declarator.bindingOrder
@@ -1590,8 +1676,13 @@ Private Sub RecordCBodyProcedure( _
                     translation, catalog, tokens(), start, i - 1, _
                     parameterCount, parameterResult)
                 If parameterResult.status = C2FB_PARAMETER_CONVERSION_UNSUPPORTED OrElse _
-                   parameterResult.status = C2FB_PARAMETER_CONVERSION_INVALID OrElse _
-                   parameterResult.status = C2FB_PARAMETER_CONVERSION_VARIADIC Then Exit Sub
+                   parameterResult.status = C2FB_PARAMETER_CONVERSION_INVALID Then
+                    If CBodyResolveUnnamedEnumParameter( _
+                        translation, catalog, tokens(), start, i - 1, _
+                        parameterCount, parameterResult) = 0 Then Exit Sub
+                ElseIf parameterResult.status = C2FB_PARAMETER_CONVERSION_VARIADIC Then
+                    Exit Sub
+                End If
                 If parameterResult.status = C2FB_PARAMETER_CONVERSION_CONVERTED Then
                     Dim parameterName As String = parameterResult.sourceName
                     Dim typeEnd As Long = i - 1
@@ -1641,6 +1732,15 @@ Private Sub RecordCBodyProcedure( _
                             C2FB_TYPE_RESOLUTION_RESOLVED
                         resolvedParameterType.freeBasicType = _
                             parameterResult.freeBasicType
+                    ElseIf CBodyParameterHasEnumSpecifier( _
+                        tokens(), start, typeEnd) <> 0 Then
+                        ' ConvertParameterInContext has already resolved this
+                        ' enum tag. The known-types-only resolver below accepts
+                        ' typedef names but can reject the same bare enum tag.
+                        resolvedParameterType.status = _
+                            C2FB_TYPE_RESOLUTION_RESOLVED
+                        resolvedParameterType.freeBasicType = _
+                            parameterResult.freeBasicType
                     ElseIf InStr(parameterResult.freeBasicType, " Ptr") = 0 Then
                         ResolveC2fbTypeModel( _
                             translation, catalog, tokens(), start, typeEnd, _
@@ -1680,9 +1780,12 @@ Private Sub RecordCBodyProcedure( _
         translation.symbolTable.symbols(index).body.isVariadic = isVariadic
         translation.symbolTable.symbols(index).body.isStatic = isStatic
         translation.symbolTable.symbols(index).body.linkName = linkName
+        translation.symbolTable.symbols(index).body.callingConvention = _
+            callingConvention
     ElseIf translation.symbolTable.symbols(index).body.returnType <> returnType OrElse _
            translation.symbolTable.symbols(index).body.parameterTypes <> parameterTypes OrElse _
-           translation.symbolTable.symbols(index).body.isVariadic <> isVariadic Then
+           translation.symbolTable.symbols(index).body.isVariadic <> isVariadic OrElse _
+           translation.symbolTable.symbols(index).body.callingConvention <> callingConvention Then
         translation.symbolTable.symbols(index).body.isAmbiguous = -1
     ElseIf linkName <> "" Then
         If translation.symbolTable.symbols(index).body.linkName <> "" AndAlso _
@@ -1693,6 +1796,8 @@ Private Sub RecordCBodyProcedure( _
         End If
     End If
     translation.symbolTable.symbols(index).body.isDeclared = -1
+    If isNoReturn <> 0 Then _
+        translation.symbolTable.symbols(index).body.isNoReturn = -1
     If declaration.isFunctionDefinition <> 0 Then _
         translation.symbolTable.symbols(index).body.hasDefinition = -1
     If declaration.isFunctionDefinition <> 0 AndAlso _
@@ -1808,6 +1913,11 @@ Private Function CBodyCallName( _
             CBodySymbolFreeBasicName(translation, catalog, index)
         If IsCBodyRuntimeProcedure(lookupName) <> 0 AndAlso _
            freeBasicName = "c2fb_crt_" & lookupName Then
+            If lookupName = "abs" Then
+                ' C abs is undefined for INT_MIN; FreeBASIC Abs preserves its
+                ' defined integer behavior without an unresolved abs_ import.
+                Return "Abs"
+            End If
             Dim mappedFreeBasicName As String = _
                 translation.symbolTable.symbols(index).freeBasicName
             If mappedFreeBasicName <> "" AndAlso _
@@ -2282,6 +2392,40 @@ Private Sub IndexCBodyTypeAliasesFromDeclarations( _
     Next
 End Sub
 
+Private Function CBodyZeroStaticAggregateInitializer( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal sourceText As String _
+) As Long
+    sourceText = Trim(sourceText)
+    If Left(sourceText, 1) = "{" Then
+        If Right(sourceText, 1) <> "}" Then Return 0
+        Dim initializerBody As String = Trim(Mid( _
+            sourceText, 2, Len(sourceText) - 2))
+        If initializerBody = "" Then Return -1
+        If Right(initializerBody, 1) = "," Then _
+            initializerBody = RTrim(Left( _
+                initializerBody, Len(initializerBody) - 1))
+
+        Dim values() As String
+        Dim valueCount As Long
+        If SplitSimpleCList( _
+            initializerBody, values(), valueCount, 0, _
+            MAX_GENERIC_STATIC_INITIALIZER_VALUES) = 0 OrElse _
+           valueCount <= 0 Then Return 0
+        For valueIndex As Long = 0 To valueCount - 1
+            If CBodyZeroStaticAggregateInitializer( _
+                translation, values(valueIndex)) = 0 Then Return 0
+        Next
+        Return -1
+    End If
+
+    If GenericNullPointerConstantText(sourceText) <> 0 Then Return -1
+    Dim integerValue As Long
+    If EvaluateGenericEnumIntegerValue( _
+        translation, sourceText, integerValue) = 0 Then Return 0
+    Return CInt(integerValue = 0) * -1
+End Function
+
 Private Sub IndexCBodyExternalObjectsFromDeclarations( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog _
@@ -2292,6 +2436,10 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
     For declarationIndex As Long = 0 To translation.sourceUnit.declarationCount - 1
         Dim declaration As C2fbDeclarationModel = _
             translation.sourceUnit.declarations(declarationIndex)
+        ' Block-local record declarations are parsed separately with their
+        ' owning function. Treating their declarators as module storage creates
+        ' fake globals for objects such as a local union used for bit casts.
+        If declaration.isBlockLocal <> 0 Then Continue For
         Dim inlineRecordTail As String
         If declaration.entryKind = C2FB_DECLARATION_RECORD Then
             ' C permits a file-scope object to follow a named record body in
@@ -2302,8 +2450,7 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
             inlineRecordTail = declaration.recordTail
             Dim recordTypePrefix As String = declaration.recordPrefix
             If declaration.recordKind = C2FB_RECORD_ENUM AndAlso _
-               declaration.recordTag = "" AndAlso _
-               declaration.recordAlias <> "" Then
+               declaration.recordTag = "" Then
                 ' An anonymous enum has no C tag to repeat in the declarator.
                 ' C2FB emits enum storage with its C int representation, so use
                 ' that primitive while indexing the following file-scope object.
@@ -2319,10 +2466,37 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                 Next
                 If recordTypePrefix <> "" Then recordTypePrefix &= " "
                 recordTypePrefix &= "int"
+            ElseIf (declaration.recordKind = C2FB_RECORD_STRUCT OrElse _
+                    declaration.recordKind = C2FB_RECORD_UNION) AndAlso _
+                   declaration.recordTag = "" AndAlso _
+                   declaration.recordAlias = "" Then
+                ' Header tables often use a file-static anonymous record.
+                ' Give its layout a private name before indexing the object.
+                Dim generatedRecordName As String
+                If RegisterCBodyAnonymousRecord( _
+                    translation, catalog, declaration.recordBody, _
+                    generatedRecordName, declaration.recordKind, _
+                    "c2fb_static_record_", -1) = 0 Then _
+                    Continue For
+                Dim prefixTokens() As String
+                Dim prefixTokenCount As Long
+                TokenizeCDeclaration( _
+                    declaration.recordPrefix, prefixTokens(), prefixTokenCount)
+                recordTypePrefix = ""
+                For prefixIndex As Long = 0 To prefixTokenCount - 1
+                    If prefixTokens(prefixIndex) = "struct" OrElse _
+                       prefixTokens(prefixIndex) = "union" Then Continue For
+                    If recordTypePrefix <> "" Then recordTypePrefix &= " "
+                    recordTypePrefix &= prefixTokens(prefixIndex)
+                Next
+                If recordTypePrefix <> "" Then recordTypePrefix &= " "
+                recordTypePrefix &= generatedRecordName
             End If
+            ' Keep a trailing initializer here. The declarator parser ignores
+            ' top-level initializers while finding the object name, and later
+            ' object indexing needs the original expression to emit storage.
             Dim recordVariableText As String = _
-                GenericDeclaratorWithoutInitializer( _
-                    recordTypePrefix & " " & declaration.recordTail)
+                recordTypePrefix & " " & declaration.recordTail
             TokenizeCDeclaration( _
                 recordVariableText, declaration.tokens(), declaration.tokenCount)
             declaration.text = recordVariableText
@@ -2522,7 +2696,10 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                     callbackArrayInitialValue, _
                     CInt(reusedStaticName <> "") * -1, callbackArrayIsUnsized, _
                     callbackArrayRank, callbackArrayDimensions, _
-                    isGlobalDefinition)
+                    isGlobalDefinition, pointerDepth, _
+                    CBodyObjectVolatileMask( _
+                        itemTokens(), itemTokenCount, _
+                        itemCommonTypeTokenCount, sourceName))
                 Continue For
             End If
 
@@ -2593,7 +2770,10 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                     callbackResult.freeBasicType, 0, 0, callbackConstObject, _
                     isPrivateStatic, callbackInitialValue, _
                     CInt(reusedStaticName <> "") * -1, 0, 0, "", _
-                    isGlobalDefinition)
+                    isGlobalDefinition, pointerDepth, _
+                    CBodyObjectVolatileMask( _
+                        itemTokens(), itemTokenCount, _
+                        itemCommonTypeTokenCount, sourceName))
                 Continue For
             End If
 
@@ -2712,8 +2892,13 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                                 If TranslateCBodyMultidimensionalStaticArrayInitializer( _
                                     translation, sourceInitializer, freeBasicType, _
                                     arrayDimensionCounts(), arrayRank, arrayCount, _
-                                    CInt(pointerDepth > 0) * -1, initializerText) = 0 Then _
-                                    Continue For
+                                    CInt(pointerDepth > 0) * -1, initializerText) = 0 Then
+                                    If translation.body.assumeZeroStaticAggregates = 0 OrElse _
+                                       CBodyZeroStaticAggregateInitializer( _
+                                           translation, sourceInitializer) = 0 Then _
+                                        Continue For
+                                    initializerText = ""
+                                End If
                             Else
                                 Dim staticInitializerStatus As Long = _
                                     TranslateGenericModuleStaticInitializer( _
@@ -2721,8 +2906,14 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                                     CInt(pointerDepth > 0) * -1, 0, _
                                     CInt(IsGenericCharacterArrayType( _
                                         translation, itemCommonType, freeBasicType, 0) <> 0) * -1, _
-                                    0, 0, arrayCount, initializerText)
-                                If staticInitializerStatus = 0 Then Continue For
+                                    0, 0, arrayCount, initializerText, "")
+                                If staticInitializerStatus = 0 Then
+                                    If translation.body.assumeZeroStaticAggregates = 0 OrElse _
+                                       CBodyZeroStaticAggregateInitializer( _
+                                           translation, sourceInitializer) = 0 Then _
+                                        Continue For
+                                    initializerText = ""
+                                End If
                             End If
                         End If
                     Else
@@ -2740,7 +2931,18 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                                 freeBasicType, initializerText, _
                                 emptySimpleContext, emptyCallableNames(), 0, _
                                 emptyParameterNames(), emptyParameterAliases(), _
-                                emptyParameterTypes(), 0, -1) = 0 Then Continue For
+                                emptyParameterTypes(), 0, -1) = 0 Then
+                                If translation.body.assumeZeroStaticAggregates = 0 OrElse _
+                                   CBodyZeroStaticAggregateInitializer( _
+                                       translation, sourceInitializer) = 0 Then _
+                                    Continue For
+                                initializerText = ""
+                            End If
+                        ElseIf translation.body.assumeZeroStaticAggregates <> 0 AndAlso _
+                               Left(LTrim(sourceInitializer), 1) = "{" AndAlso _
+                               CBodyZeroStaticAggregateInitializer( _
+                                   translation, sourceInitializer) <> 0 Then
+                            initializerText = ""
                         ElseIf pointerDepth > 0 AndAlso _
                                GenericNullPointerConstantText(sourceInitializer) <> 0 Then
                             ' Keep the declared pointer type for the initializer;
@@ -2768,7 +2970,10 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                 arrayCount, CInt(arrayDepth <> 0), isConstObject, _
                 isPrivateStatic, initializerText, _
                 CInt(reusedStaticName <> "") * -1, isUnsizedArray, _
-                arrayRank, arrayDimensions, isGlobalDefinition)
+                arrayRank, arrayDimensions, isGlobalDefinition, pointerDepth, _
+                CBodyObjectVolatileMask( _
+                    itemTokens(), itemTokenCount, _
+                    itemCommonTypeTokenCount, sourceName))
         Next
     Next
 End Sub

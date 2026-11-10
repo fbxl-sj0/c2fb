@@ -227,6 +227,8 @@ Private Type C2fbCTypeModel
     baseName As String
     pointerDepth As Long
     isConst As Long
+    ' Bit zero is the base type; each higher bit is one pointer level.
+    volatileMask As Long
     isEnum As Long
     isStruct As Long
     isUnion As Long
@@ -238,6 +240,7 @@ Private Type C2fbResolvedTypeModel
     freeBasicType As String
     pointerCount As Long
     isConst As Long
+    volatileMask As Long
 End Type
 
 Private Type C2fbParameterConversionResultModel
@@ -279,12 +282,14 @@ Private Type C2fbBodyTranslationOptions
     keepUnresolvedDependencies As Long
     includeExistingBodies As Long
     includeHeaderInlineBodies As Long
-    includeHeaderInlineBodyNames As String
+    includeHeaderBodyNames As String
     includeIncludedCSourceBodies As Long
     includeGlobalDefinitions As Long
     assertionsStripped As Long
+    profileTimings As Long
     assumeSingleThreadedAtomics As Long
     atomicMutexRuntime As Long
+    assumeZeroStaticAggregates As Long
     targetProfile As C2fbTargetProfile
     sourceLabel As String
     sourceMapMode As C2fbSourceMapMode
@@ -376,7 +381,7 @@ Private Type C2fbFunctionScannerOptionsModel
     sourceOriginPrecision As C2fbSourceOriginPrecision
     collectLibraryPragmas As C2fbLibraryPragmaCollectionMode
     collectHeaderInlineBodies As Long
-    includeHeaderInlineBodyNames As String
+    includeHeaderBodyNames As String
     collectIncludedCSourceBodies As Long
 End Type
 
@@ -389,7 +394,7 @@ Private Type C2fbFunctionScannerSettingsModel
     collectRecordModels As Long
     retainFunctionBodies As Long
     collectHeaderInlineBodies As Long
-    includeHeaderInlineBodyNames As String
+    includeHeaderBodyNames As String
     collectIncludedCSourceBodies As Long
     recognizeCLinkageBlocks As Long
     resetConditionalBranches As Long
@@ -514,6 +519,8 @@ Private Type C2fbDeclarationModel
     recordFields(Any) As C2fbRecordFieldSourceModel
     recordFieldCount As Long
     recordFieldsComplete As Long
+    ' Later body passes retry enum expressions until their dependencies resolve.
+    enumValuesNeedResolution As Long
     functionDeclaration As C2fbFunctionDeclarationModel
     tokens(Any) As String
     tokenCount As Long
@@ -523,11 +530,12 @@ Private Type C2fbDeclarationModel
     isPacked As Long
     packValue As Long
     recordAlignment As Long
-    ignoredTypedefAlignment As Long
+    typedefAlignment As Long
     hasNestedRecord As Long
     unsupportedAssemblyName As Long
     unsupported As Long
     isFunctionDefinition As Long
+    isNoReturn As Long
     isBlockLocal As Long
     isConditional As Long
     hasDirectives As Long
@@ -603,6 +611,7 @@ Private Type C2fbRecordBindingModel
     isPacked As Long
     packValue As Long
     alignmentValue As Long
+    naturalAlignmentValue As Long
     fields(Any) As C2fbRecordFieldBindingModel
     fieldCount As Long
     items(Any) As C2fbRecordBindingItemModel
@@ -689,13 +698,17 @@ Private Type CGenericHeaderTypeAlias
     isArray As Long
     isFunction As Long
     isForward As Long
+    deferredAfterRecords As Long
     functionPointerDepth As Long
+    alignmentValue As Long
+    naturalAlignmentValue As Long
 End Type
 
 Private Type CGenericTypeOverride
     sourceName As String
     freeBasicType As String
     isTypedefHint As Long
+    alignmentValue As Long
 End Type
 
 Private Type CGenericTypedefExpansion
@@ -738,6 +751,8 @@ Private Type CGenericSymbolRename
     sourceName As String
     freeBasicName As String
     renameNamespace As C2fbSymbolRenameNamespace
+    reusedStaticFreeBasicType As String
+    reusedStaticArrayCount As Long
     matched As Long
 End Type
 
@@ -848,6 +863,8 @@ Private Type C2fbBodyExternalObjectModel
     storageName As String
     freeBasicType As String
     initializerText As String
+    pointerCount As Long
+    volatileMask As Long
     arrayCount As Long
     arrayRank As Long
     arrayDimensions As String
@@ -873,10 +890,12 @@ End Type
 Private Type C2fbBodySymbolModel
     callNameOverride As String
     linkName As String
+    callingConvention As String
     returnType As String
     parameterTypes As String
     parameterCount As Long
     isVariadic As Long
+    isNoReturn As Long
     isStatic As Long
     isExternal As Long
     isAmbiguous As Long
@@ -926,6 +945,7 @@ Private Type GenericEnumMember
     enumTagName As String
     integerValue As Long
     integerValueKnown As Long
+    enumValueRetryStage As Long
     isEmitted As Long
 End Type
 
@@ -954,12 +974,16 @@ Private Type CBodyRecordField
     sourceType As String
     pointerCount As Long
     isConst As Long
+    volatileMask As Long
     isArray As Long
+    isFlexibleArray As Long
     arrayBound As String
+    freeBasicArrayCountExpression As String
     bitWidth As Long
     bitOffset As Long
     nestedRecordKind As C2fbRecordKind
     callbackType As String
+    anonymousUnionGroup As Long
 End Type
 
 Private Type CBodyRecordBinding
@@ -997,6 +1021,8 @@ Private Type FbBodyField
     name As String
     typeName As String
     isArray As Long
+    arrayCount As Long
+    freeBasicArrayCountExpression As String
     isUnionMember As Long
     isPrivate As Long
     headerName As String
@@ -1019,6 +1045,7 @@ End Type
 Private Type C2fbBodyTranslationStateModel
     assumeSingleThreadedAtomics As Long
     atomicMutexRuntime As Long
+    assumeZeroStaticAggregates As Long
     includeGlobalDefinitions As Long
     aliases(Any) As CBodyTypeAlias
     aliasCount As Long
@@ -1036,6 +1063,8 @@ Private Type C2fbBodyTranslationStateModel
     recordBindings(Any) As CBodyRecordBinding
     recordBindingCount As Long
     localRecordSerial As Long
+    staticRecordSerial As Long
+    anonymousUnionSerial As Long
     callbacks(Any) As CBodyCallback
     callbackCount As Long
 End Type
@@ -1162,6 +1191,7 @@ End Type
 ' Collection and lowering state owned by the generic-header pipeline.
 Private Type C2fbGenericHeaderTranslationStateModel
     rootSourcePath As String
+    usesCLongDouble As Long
     headerTypeAliases(Any) As CGenericHeaderTypeAlias
     headerTypeAliasCount As Long
     title As String
@@ -1188,6 +1218,8 @@ Private Type C2fbGenericHeaderTranslationStateModel
     recordPlanCount As Long
     enumMembers(Any) As GenericEnumMember
     enumMemberCount As Long
+    ' Exact-name lookup preserves the first source enumerator on duplicates.
+    enumMemberIndex As C2fbStringIndexMapModel
     headerMacros(Any) As C2fbGenericHeaderMacroModel
     headerMacroCount As Long
     headerMacroIndex As C2fbStringIndexMapModel

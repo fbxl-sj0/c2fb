@@ -1210,6 +1210,46 @@ Private Sub ResetC2fbFbLayoutFile( _
     Next
 End Sub
 
+Private Function FreeBasicBodyFieldArrayCount( _
+    ByVal sourceBounds As String _
+) As Long
+    Dim dimensions() As String
+    Dim dimensionCount As Long
+    If SplitSimpleCList( _
+        sourceBounds, dimensions(), dimensionCount) = 0 OrElse _
+       dimensionCount < 1 OrElse _
+       dimensionCount > MAX_GENERIC_ARRAY_RANK Then Return 0
+
+    Dim totalCount As LongInt = 1
+    For dimensionIndex As Long = 0 To dimensionCount - 1
+        Dim rangePosition As Long = InStr(LCase(dimensions(dimensionIndex)), " to ")
+        Dim lowerBound As Long = 0
+        Dim upperBound As Long
+        If rangePosition > 0 Then
+            If EvaluateSimpleArrayBound( _
+                Trim(Left(dimensions(dimensionIndex), rangePosition - 1)), _
+                lowerBound, MAX_GENERIC_ARRAY_COUNT, -1) = 0 OrElse _
+               EvaluateSimpleArrayBound( _
+                Trim(Mid(dimensions(dimensionIndex), rangePosition + 4)), _
+                upperBound, MAX_GENERIC_ARRAY_COUNT, -1) = 0 OrElse _
+               upperBound < lowerBound Then Return 0
+            upperBound = upperBound - lowerBound
+        ElseIf EvaluateSimpleArrayBound( _
+            Trim(dimensions(dimensionIndex)), upperBound, _
+            MAX_GENERIC_ARRAY_COUNT, -1) <> 0 Then
+            lowerBound = 0
+        Else
+            Return 0
+        End If
+
+        Dim extent As LongInt = CLngInt(upperBound) + 1
+        If extent <= 0 OrElse _
+           totalCount > MAX_GENERIC_ARRAY_COUNT \ extent Then Return 0
+        totalCount *= extent
+    Next
+    Return CLng(totalCount)
+End Function
+
 Private Sub IndexC2fbFbLayoutLine( _
     ByRef catalog As C2fbProjectCatalog, _
     ByRef state As C2fbFbLayoutScanStateModel, _
@@ -1282,7 +1322,9 @@ Private Sub IndexC2fbFbLayoutLine( _
                     catalog.bodyTypeAliases(aliasIndex).isPrivate = _
                         declarationIsPrivate
                 Else
-                    If catalog.bodyTypeAliasCount >= MAX_FUNCTIONS Then _
+                    ' SDK type indexes can exceed the function-work limit.
+                    If catalog.bodyTypeAliasCount >= _
+                       MAX_C2FB_BODY_TYPE_ALIASES Then _
                         ReportError("port type aliases exceed the configured limit")
                     If catalog.bodyTypeAliasCount > UBound(catalog.bodyTypeAliases) Then _
                         ReDim Preserve catalog.bodyTypeAliases( _
@@ -1324,10 +1366,17 @@ Private Sub IndexC2fbFbLayoutLine( _
     Wend
     Dim fieldName As String = Left(lineText, position - 1)
     Dim isArray As Long = 0
+    Dim arrayCount As Long = 0
     SkipCSpaces(lineText, position)
     If Mid(lineText, position, 1) = "(" Then
+        Dim arrayBoundsStart As Long = position + 1
+        Dim arrayBoundsEnd As Long = position
         If ScanSimpleExpressionGroup( _
-            lineText, position, Asc("("), Asc(")")) = 0 Then Exit Sub
+            lineText, arrayBoundsEnd, Asc("("), Asc(")")) = 0 Then Exit Sub
+        arrayCount = FreeBasicBodyFieldArrayCount(Trim(Mid( _
+            lineText, arrayBoundsStart, _
+            arrayBoundsEnd - arrayBoundsStart - 1)))
+        position = arrayBoundsEnd
         isArray = -1
         SkipCSpaces(lineText, position)
     End If
@@ -1362,6 +1411,7 @@ Private Sub IndexC2fbFbLayoutLine( _
         .name = fieldName
         .typeName = typeName
         .isArray = isArray
+        .arrayCount = arrayCount
         .isUnionMember = state.typeIsUnion(state.typeDepth - 1)
         .isPrivate = state.typePrivate(state.typeDepth - 1)
         .headerName = fileName

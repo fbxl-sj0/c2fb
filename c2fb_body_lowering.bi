@@ -36,10 +36,10 @@ Private Function TranslateStructuredBody( _
     parameterAliases() As String, _
     parameterTypes() As String, _
     ByRef symbolCount As Long, _
-    ByRef generatedAggregateInitializerHelpers As String _
+    ByRef generatedBodyHelpers As String _
 ) As Long
     translatedBody = ""
-    generatedAggregateInitializerHelpers = ""
+    generatedBodyHelpers = ""
     Dim context As SimpleBodyContext
     context.functionName = functionName
     ResetSimpleBodyFailure(context)
@@ -100,9 +100,17 @@ Private Function TranslateStructuredBody( _
     Next
     If statementCount = 0 Then translatedBody = "    ' empty C function body"
     If returnType <> "void" AndAlso finalStatementTerminates = 0 Then
-        ReportC2fbRejected(translation,  _
-            functionName, "missing-return", "final path is not known to return")
-        Return 0
+        If functionName = "main" AndAlso returnType = "c2fb_c_int" Then
+            ' C specifies an implicit return value of zero when main reaches
+            ' the end of its body without an explicit return statement.
+            If translatedBody <> "" Then translatedBody &= Chr(10)
+            translatedBody &= "    Return 0"
+        Else
+            ReportC2fbRejected(translation, _
+                functionName, "missing-return", _
+                "final path is not known to return")
+            Return 0
+        End If
     End If
     If returnType = "void" AndAlso finalStatementTerminates = 0 AndAlso _
        context.allocaHeadName <> "" Then
@@ -111,8 +119,7 @@ Private Function TranslateStructuredBody( _
     End If
     If context.declarations <> "" Then _
         translatedBody = context.declarations & Chr(10) & translatedBody
-    generatedAggregateInitializerHelpers = _
-        context.generatedAggregateInitializerHelpers
+    generatedBodyHelpers = context.generatedBodyHelpers
     Return -1
 End Function
 
@@ -186,11 +193,10 @@ Private Function BuildSimpleProcedure( _
     Dim functionDeclaration As C2fbFunctionDeclarationModel = _
         sourceItem.declaration.functionDeclaration
     If C2fbCTextContainsIdentifier( _
-        sourceItem.declaration.text, "volatile") <> 0 OrElse _
-       C2fbCTextContainsIdentifier(sourceItem.body, "volatile") <> 0 Then
+        sourceItem.declaration.text, "volatile") <> 0 Then
         ReportC2fbRejected( _
             translation, functionName, "volatile-semantics-not-preserved", _
-            "volatile access semantics are not preserved by FreeBASIC")
+            "volatile-qualified function parameters are not supported")
         Return procedureText
     End If
     ' Keep body conversion conservative; every unrecognized statement rejects the candidate.
@@ -415,7 +421,9 @@ Private Function BuildSimpleProcedure( _
         procedureBinding.linkName = sourceItem.declaration.linkName
     procedureBinding.returnType = returnType
     procedureBinding.parameterList = parameterList
-    procedureBinding.callingConvention = "CDecl"
+    procedureBinding.callingConvention = CFunctionCallingConvention( _
+        sourceItem.declaration.text, functionName, _
+        C2FB_TYPE_MAPPING_GENERIC_HEADER)
     procedureBinding.isSub = CInt(returnType = "void") * -1
     procedureBinding.isPrivate = structuredStatic
 
@@ -437,16 +445,16 @@ Private Function BuildSimpleProcedure( _
     End If
 
     Dim structuredBody As String
-    Dim generatedAggregateInitializerHelpers As String
+    Dim generatedBodyHelpers As String
     Dim totalSymbolCount As Long = argumentCount
     If TranslateStructuredBody(translation, catalog, functionName, bodyText, structuredBody, returnType, callableNames(), _
                                callableCount, sourceParameterNames(), _
                                sourceParameterAliases(), sourceParameterTypes(), totalSymbolCount, _
-                               generatedAggregateInitializerHelpers) = 0 Then Return procedureText
+                               generatedBodyHelpers) = 0 Then Return procedureText
 
     procedureText = FreeBasicProcedureDefinition(procedureBinding, structuredBody)
-    If generatedAggregateInitializerHelpers <> "" Then _
-        procedureText = generatedAggregateInitializerHelpers & Chr(10) & procedureText
+    If generatedBodyHelpers <> "" Then _
+        procedureText = generatedBodyHelpers & Chr(10) & procedureText
     Return procedureText
 End Function
 /' end of c2fb_body_lowering.bi '/

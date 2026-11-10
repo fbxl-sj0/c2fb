@@ -1273,6 +1273,270 @@ Private Sub WriteGenericHeaderObjectMacroReplacements( _
     Next
 End Sub
 
+Private Function GenericHexFloatDigitValue(ByVal character As Long) As Long
+    If character >= Asc("0") AndAlso character <= Asc("9") Then _
+        Return character - Asc("0")
+    If character >= Asc("A") AndAlso character <= Asc("F") Then _
+        Return character - Asc("A") + 10
+    If character >= Asc("a") AndAlso character <= Asc("f") Then _
+        Return character - Asc("a") + 10
+    Return -1
+End Function
+
+Private Function MultiplyGenericHexFloatDecimalDigits( _
+    digits() As UByte, ByRef digitCount As Long, ByVal factor As Long _
+) As Long
+    Dim carry As Long = 0
+    For digitIndex As Long = 0 To digitCount - 1
+        Dim product As Long = CLng(digits(digitIndex)) * factor + carry
+        digits(digitIndex) = CByte(product Mod 10)
+        carry = product \ 10
+    Next
+    While carry > 0
+        If digitCount > UBound(digits) Then Return 0
+        digits(digitCount) = CByte(carry Mod 10)
+        digitCount += 1
+        carry \= 10
+    Wend
+    Return -1
+End Function
+
+Private Function AddGenericHexFloatDecimalDigits( _
+    digits() As UByte, ByRef digitCount As Long, ByVal addend As Long _
+) As Long
+    Dim carry As Long = addend
+    For digitIndex As Long = 0 To digitCount - 1
+        Dim sum As Long = CLng(digits(digitIndex)) + carry
+        digits(digitIndex) = CByte(sum Mod 10)
+        carry = sum \ 10
+        If carry = 0 Then Return -1
+    Next
+    While carry > 0
+        If digitCount > UBound(digits) Then Return 0
+        digits(digitCount) = CByte(carry Mod 10)
+        digitCount += 1
+        carry \= 10
+    Wend
+    Return -1
+End Function
+
+Private Function GenericHexFloatDecimalDigitsToString( _
+    digits() As UByte, ByVal digitCount As Long _
+) As String
+    Dim result As String = ""
+    For digitIndex As Long = digitCount - 1 To 0 Step -1
+        result &= Chr(Asc("0") + digits(digitIndex))
+    Next
+    Return result
+End Function
+
+Private Function GenericHexFloatScientificText( _
+    ByVal decimalDigits As String, ByVal decimalPoint As Long, _
+    ByVal precision As Long _
+) As String
+    Dim firstNonzero As Long = 1
+    While firstNonzero <= Len(decimalDigits) AndAlso _
+          Mid(decimalDigits, firstNonzero, 1) = "0"
+        firstNonzero += 1
+    Wend
+    If firstNonzero > Len(decimalDigits) Then Return "0.0e0"
+
+    Dim decimalExponent As Long = decimalPoint - firstNonzero
+    Dim significantDigits As String = Mid(decimalDigits, firstNonzero)
+    If Len(significantDigits) > precision Then
+        Dim roundedDigits As String = Left(significantDigits, precision)
+        Dim nextDigit As Long = Asc(significantDigits, precision + 1) - Asc("0")
+        Dim hasRemainingNonzero As Long = 0
+        For index As Long = precision + 2 To Len(significantDigits)
+            If Asc(significantDigits, index) <> Asc("0") Then
+                hasRemainingNonzero = -1
+                Exit For
+            End If
+        Next
+        Dim lastDigit As Long = Asc(roundedDigits, precision) - Asc("0")
+        Dim roundUp As Long = CInt( _
+            nextDigit > 5 OrElse _
+            (nextDigit = 5 AndAlso _
+             (hasRemainingNonzero <> 0 OrElse (lastDigit Mod 2) <> 0)))
+        If roundUp <> 0 Then
+            Dim position As Long = precision
+            While position > 0
+                Dim currentDigit As Long = Asc(roundedDigits, position)
+                If currentDigit = Asc("9") Then
+                    roundedDigits = Left(roundedDigits, position - 1) & "0" & _
+                        Mid(roundedDigits, position + 1)
+                    position -= 1
+                Else
+                    roundedDigits = Left(roundedDigits, position - 1) & _
+                        Chr(currentDigit + 1) & Mid(roundedDigits, position + 1)
+                    Exit While
+                End If
+            Wend
+            If position = 0 Then
+                roundedDigits = "1" & String(precision - 1, "0")
+                decimalExponent += 1
+            End If
+        End If
+        significantDigits = roundedDigits
+    End If
+
+    Dim exponentText As String = Trim(Str(decimalExponent))
+    If Len(significantDigits) = 1 Then _
+        Return significantDigits & "e" & exponentText
+    Return Left(significantDigits, 1) & "." & _
+        Mid(significantDigits, 2) & "e" & exponentText
+End Function
+
+Private Function TranslateGenericHexFloatingMacroLiteral( _
+    ByVal sourceToken As String, ByRef freeBasicValue As String, _
+    ByRef freeBasicType As String _
+) As Long
+    Dim lowerToken As String = LCase(sourceToken)
+    If Left(lowerToken, 2) <> "0x" Then Return 0
+
+    Dim position As Long = 3
+    Dim significand As String = ""
+    Dim significandDigitCount As Long = 0
+    Dim fractionDigitCount As Long = 0
+    While position <= Len(sourceToken) AndAlso _
+          IsHexDigit(Asc(sourceToken, position)) <> 0
+        significand &= Mid(sourceToken, position, 1)
+        position += 1
+        significandDigitCount += 1
+    Wend
+    If Mid(sourceToken, position, 1) = "." Then
+        position += 1
+        While position <= Len(sourceToken) AndAlso _
+              IsHexDigit(Asc(sourceToken, position)) <> 0
+            significand &= Mid(sourceToken, position, 1)
+            position += 1
+            significandDigitCount += 1
+            fractionDigitCount += 1
+        Wend
+    End If
+    If significandDigitCount = 0 OrElse _
+       significandDigitCount > MAX_GENERIC_HEX_FLOAT_SIGNIFICAND_DIGITS OrElse _
+       LCase(Mid(sourceToken, position, 1)) <> "p" Then Return 0
+
+    position += 1
+    Dim exponentSign As Long = 1
+    If Mid(sourceToken, position, 1) = "+" Then
+        position += 1
+    ElseIf Mid(sourceToken, position, 1) = "-" Then
+        exponentSign = -1
+        position += 1
+    End If
+    Dim exponentStart As Long = position
+    Dim exponentMagnitude As Long = 0
+    While position <= Len(sourceToken) AndAlso _
+          Asc(sourceToken, position) >= Asc("0") AndAlso _
+          Asc(sourceToken, position) <= Asc("9")
+        Dim exponentDigit As Long = Asc(sourceToken, position) - Asc("0")
+        If exponentMagnitude > _
+           (MAX_GENERIC_HEX_FLOAT_EXPONENT - exponentDigit) \ 10 Then Return 0
+        exponentMagnitude = exponentMagnitude * 10 + exponentDigit
+        position += 1
+    Wend
+    If position = exponentStart Then Return 0
+
+    Dim suffix As String = LCase(Mid(sourceToken, position, 1))
+    If suffix = "f" Then
+        freeBasicType = "Single"
+        position += 1
+    ElseIf suffix = "l" Then
+        Return 0
+    Else
+        freeBasicType = "Double"
+    End If
+    If position <= Len(sourceToken) AndAlso _
+       IsIdentifierPart(Asc(sourceToken, position)) <> 0 Then Return 0
+
+    Dim binaryExponent As Long = _
+        exponentSign * exponentMagnitude - 4 * fractionDigitCount
+    While Len(significand) > 1 AndAlso Right(significand, 1) = "0"
+        significand = Left(significand, Len(significand) - 1)
+        binaryExponent += 4
+    Wend
+    While Len(significand) > 1 AndAlso Left(significand, 1) = "0"
+        significand = Mid(significand, 2)
+    Wend
+    If significand = "0" Then
+        freeBasicValue = "0.0"
+    Else
+        Dim leadingHexDigit As Long = _
+            GenericHexFloatDigitValue(Asc(significand, 1))
+        Dim leadingBitCount As Long = 1
+        While leadingHexDigit >= 2
+            leadingHexDigit \= 2
+            leadingBitCount += 1
+        Wend
+        Dim highestBinaryExponent As Long = _
+            4 * (Len(significand) - 1) + leadingBitCount - 1 + binaryExponent
+        Dim maximumBinaryExponent As Long
+        Dim minimumSubnormalExponent As Long
+        If freeBasicType = "Single" Then
+            maximumBinaryExponent = 127
+            minimumSubnormalExponent = -149
+        Else
+            maximumBinaryExponent = 1023
+            minimumSubnormalExponent = -1074
+        End If
+        If highestBinaryExponent > maximumBinaryExponent Then Return 0
+        If highestBinaryExponent < minimumSubnormalExponent - 1 Then
+            freeBasicValue = "0.0"
+        Else
+            If binaryExponent < -MAX_GENERIC_HEX_FLOAT_DECIMAL_DIGITS OrElse _
+               binaryExponent > MAX_GENERIC_HEX_FLOAT_EXPONENT Then Return 0
+
+            Dim decimalDigits(0 To MAX_GENERIC_HEX_FLOAT_DECIMAL_DIGITS - 1) As UByte
+            Dim decimalDigitCount As Long = 1
+            decimalDigits(0) = 0
+            For sourceIndex As Long = 1 To Len(significand)
+                If MultiplyGenericHexFloatDecimalDigits( _
+                    decimalDigits(), decimalDigitCount, 16) = 0 OrElse _
+                   AddGenericHexFloatDecimalDigits( _
+                    decimalDigits(), decimalDigitCount, _
+                    GenericHexFloatDigitValue(Asc(significand, sourceIndex))) = 0 Then _
+                    Return 0
+            Next
+
+            Dim decimalPrecision As Long = _
+                IIf(freeBasicType = "Single", 9, 17)
+            If binaryExponent >= 0 Then
+                For exponentIndex As Long = 1 To binaryExponent
+                    If MultiplyGenericHexFloatDecimalDigits( _
+                        decimalDigits(), decimalDigitCount, 2) = 0 Then Return 0
+                Next
+                Dim integerDigits As String = _
+                    GenericHexFloatDecimalDigitsToString( _
+                        decimalDigits(), decimalDigitCount)
+                freeBasicValue = GenericHexFloatScientificText( _
+                    integerDigits, Len(integerDigits), decimalPrecision)
+            Else
+                Dim decimalPlaces As Long = -binaryExponent
+                If decimalPlaces > MAX_GENERIC_HEX_FLOAT_DECIMAL_DIGITS Then Return 0
+                For exponentIndex As Long = 1 To decimalPlaces
+                    If MultiplyGenericHexFloatDecimalDigits( _
+                        decimalDigits(), decimalDigitCount, 5) = 0 Then Return 0
+                Next
+                Dim integerDigits As String = _
+                    GenericHexFloatDecimalDigitsToString( _
+                        decimalDigits(), decimalDigitCount)
+                Dim decimalPoint As Long = Len(integerDigits) - decimalPlaces
+                freeBasicValue = GenericHexFloatScientificText( _
+                    integerDigits, decimalPoint, decimalPrecision)
+            End If
+        End If
+    End If
+
+    If freeBasicType = "Single" Then
+        freeBasicValue &= "!"
+    Else
+        freeBasicValue &= "#"
+    End If
+    Return -1
+End Function
+
 Private Function TranslateGenericFloatingMacroLiteral( _
     ByRef translation As C2fbTranslationContext, _
     ByVal rawValue As String, ByRef freeBasicValue As String, _
@@ -1292,7 +1556,12 @@ Private Function TranslateGenericFloatingMacroLiteral( _
         rawValue, tokens(), tokenCount) = 0 OrElse tokenCount <> 1 Then Return 0
     Dim sourceToken As String = tokens(0)
     Dim lowerSourceToken As String = LCase(sourceToken)
-    If Left(lowerSourceToken, 2) = "0x" Then Return 0
+    If Left(lowerSourceToken, 2) = "0x" Then
+        If TranslateGenericHexFloatingMacroLiteral( _
+            sourceToken, freeBasicValue, freeBasicType) = 0 Then Return 0
+        If signText = "-" Then freeBasicValue = "-" & freeBasicValue
+        Return -1
+    End If
     Dim lastByte As Long = Asc(sourceToken, Len(sourceToken))
     If InStr(sourceToken, ".") = 0 AndAlso _
        InStr(lowerSourceToken, "e") = 0 AndAlso _

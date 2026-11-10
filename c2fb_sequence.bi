@@ -66,6 +66,11 @@ Private Function SimpleConvertedValue( _
     ByRef value As SimpleExpressionValue, ByVal targetType As String _
 ) As String
     Dim normalizedTargetType As String = NormalizeFbBodyType(catalog, targetType)
+    Dim halfFloatText As String = SimpleHalfFloatValueText( _
+        translation, catalog, value, normalizedTargetType)
+    If halfFloatText <> "" Then Return halfFloatText
+    If NormalizeFbBodyType(catalog, value.typeName) = normalizedTargetType Then _
+        Return value.text
     If InStr(normalizedTargetType, " Ptr") <> 0 OrElse _
        IsCBodyCallbackTypeInContext(translation, normalizedTargetType) <> 0 Then
         Return SimpleValueCast( _

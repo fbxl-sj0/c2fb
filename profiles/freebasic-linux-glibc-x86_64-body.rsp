@@ -11,6 +11,7 @@
 --type-map=__syscall_slong_t=CLong
 --type-map=lldiv_t=lldiv_t
 --type-map=ssize_t=ssize_t
+--type-map=size_t=CULong
 --type-map=pthread_t=CULong
 --type-map=FILE=FILE
 --type-map=pthread_mutex_t=pthread_mutex_t
@@ -22,6 +23,8 @@
 --type-map=wchar_t=Long
 --type-map=intptr_t=CLong
 --type-map=uintptr_t=CULong
+# glibc x86-64 and FreeBASIC both use all-bits-zero static storage for nulls.
+--assume-zero-static-aggregates
 
 # Match glibc x86-64 pthread storage and time types used by source-unit bodies.
 # end of freebasic-linux-glibc-x86_64-body.rsp

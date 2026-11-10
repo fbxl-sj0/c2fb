@@ -190,22 +190,48 @@ Private Function IsCFunctionReturnTypePrefix( _
 ) As Long
     If firstToken > lastToken Then Return 0
     Dim foundType As Long = 0
-    For tokenIndex As Long = firstToken To lastToken
+    Dim tokenIndex As Long = firstToken
+    While tokenIndex <= lastToken
         If IsIdentifierToken(tokens(tokenIndex)) = 0 Then Return 0
+        If tokens(tokenIndex) = "_Atomic" AndAlso _
+           tokenIndex < lastToken AndAlso tokens(tokenIndex + 1) = "(" Then
+            ' Treat the wrapped type-name as one declaration specifier here.
+            ' ParseCTypeModel normalizes the wrapper when resolving its type.
+            Dim nestingDepth As Long = 1
+            Dim closingToken As Long = tokenIndex + 2
+            While closingToken <= lastToken AndAlso nestingDepth > 0
+                If tokens(closingToken) = "(" Then
+                    nestingDepth += 1
+                ElseIf tokens(closingToken) = ")" Then
+                    nestingDepth -= 1
+                End If
+                If nestingDepth > 0 Then closingToken += 1
+            Wend
+            If nestingDepth <> 0 OrElse closingToken = tokenIndex + 2 Then _
+                Return 0
+            foundType = -1
+            tokenIndex = closingToken + 1
+            Continue While
+        End If
         Select Case tokens(tokenIndex)
         Case "auto", "extern", "inline", "__inline", "__inline__", _
              "register", "static", "typedef", _
              "const", "volatile", "restrict", "_Noreturn", "__thread", _
              "_Thread_local", "thread_local", _
              "__restrict", "__restrict__", "struct", "union", "enum"
-            Continue For
+            tokenIndex += 1
+            Continue While
         End Select
-        If IsAttributeToken(tokens(tokenIndex)) <> 0 Then Continue For
+        If IsAttributeToken(tokens(tokenIndex)) <> 0 Then
+            tokenIndex += 1
+            Continue While
+        End If
         ' Unknown identifiers can be typedef names. Treating them as type
         ' specifiers lets the name finder work across projects whose private
         ' type catalog is not available to C2FB.
         foundType = -1
-    Next
+        tokenIndex += 1
+    Wend
     Return foundType
 End Function
 
@@ -227,6 +253,34 @@ Private Function ParseCFunctionDeclarationModel( _
     Next
 
     For candidateStart As Long = 1 To lastToken
+        Dim candidateInsideAtomicType As Long = 0
+        Dim atomicSpecifier As Long = 0
+        While atomicSpecifier <= candidateStart
+            If tokens(atomicSpecifier) = "_Atomic" AndAlso _
+               atomicSpecifier < lastToken AndAlso _
+               tokens(atomicSpecifier + 1) = "(" Then
+                Dim nestingDepth As Long = 1
+                Dim closingToken As Long = atomicSpecifier + 2
+                While closingToken <= lastToken AndAlso nestingDepth > 0
+                    If tokens(closingToken) = "(" Then
+                        nestingDepth += 1
+                    ElseIf tokens(closingToken) = ")" Then
+                        nestingDepth -= 1
+                    End If
+                    If nestingDepth > 0 Then closingToken += 1
+                Wend
+                If nestingDepth <> 0 Then Return 0
+                If candidateStart >= atomicSpecifier AndAlso _
+                   candidateStart <= closingToken Then
+                    candidateInsideAtomicType = -1
+                    Exit While
+                End If
+                atomicSpecifier = closingToken + 1
+            Else
+                atomicSpecifier += 1
+            End If
+        Wend
+        If candidateInsideAtomicType <> 0 Then Continue For
         If IsCFunctionReturnTypePrefix(tokens(), 0, candidateStart - 1) = 0 Then Continue For
         Dim position As Long = candidateStart
         Dim candidate As C2fbDeclaratorModel

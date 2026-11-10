@@ -118,8 +118,9 @@ Private Function AddGenericMacroExpansionPatternsForRestoredMacros( _
     ResetC2fbStringIndexMap(macroStateIndex)
 
     Dim lineReader As C2fbLogicalSourceLineReaderModel
-    If OpenC2fbLogicalSourceLineReader(lineReader, preprocessedPath) = 0 Then _
-        Return 0
+    If OpenC2fbLogicalSourceLineReader(lineReader, preprocessedPath) = 0 Then
+        Return 1
+    End If
     Dim lineText As String
     Dim firstLine As Long
     Dim wasContinued As Long
@@ -137,7 +138,7 @@ Private Function AddGenericMacroExpansionPatternsForRestoredMacros( _
         If stateIndex < 0 Then
             If macroStateCount >= MAX_GENERIC_HEADER_MACROS Then
                 CloseC2fbLogicalSourceLineReader(lineReader)
-                Return 0
+                Return 2
             End If
             If macroStateCount > UBound(macroStates) Then _
                 ReDim Preserve macroStates( _
@@ -146,7 +147,7 @@ Private Function AddGenericMacroExpansionPatternsForRestoredMacros( _
             If AddC2fbStringIndexMapEntry( _
                 macroStateIndex, macro.sourceName, stateIndex) <> -1 Then
                 CloseC2fbLogicalSourceLineReader(lineReader)
-                Return 0
+                Return 3
             End If
             macroStates(stateIndex).sourceName = macro.sourceName
             macroStateCount += 1
@@ -156,8 +157,9 @@ Private Function AddGenericMacroExpansionPatternsForRestoredMacros( _
     CloseC2fbLogicalSourceLineReader(lineReader)
 
     Dim macroTableReader As C2fbTextFileLineReaderModel
-    If OpenC2fbTextFileLineReader(macroTableReader, macroTablePath) = 0 Then _
-        Return 0
+    If OpenC2fbTextFileLineReader(macroTableReader, macroTablePath) = 0 Then
+        Return 4
+    End If
     While ReadC2fbTextFileLine(macroTableReader, lineText) <> 0
         If Left(LTrim(lineText), 1) <> "#" Then Continue While
         Dim macro As C2fbMacroDefinitionModel
@@ -176,7 +178,7 @@ Private Function AddGenericMacroExpansionPatternsForRestoredMacros( _
             policy, macro.sourceName, -1)
     Wend
     CloseC2fbTextFileLineReader(macroTableReader)
-    Return -1
+    Return 0
 End Function
 
 Private Sub SetGenericHeaderMacroInContext( _

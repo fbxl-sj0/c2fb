@@ -13,10 +13,13 @@ Purpose:
     - Build a type-only generic-header binding for the selected C source.
     - Apply shared and per-source compiler options in tree mode.
     - Bound concurrent work while keeping per-file outputs independent.
+    - Report completed source units in an optional streaming progress mode.
     - Filter tree inputs by source-relative patterns when requested.
     - Filter indexed FreeBASIC bindings by source-relative patterns when requested.
     - Combine that binding with an optional FreeBASIC source index in a
       temporary overlay.
+    - Include unique FreeBASIC implementations that own selected interface
+      declarations, even when the implementation filename differs.
     - Translate and publish a C body candidate plus its type context.
 
 This file intentionally does NOT contain:
@@ -26,16 +29,19 @@ This file intentionally does NOT contain:
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fnmatch
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 
 BODY_SOURCE_SUFFIXES = {".bas", ".bi"}
@@ -48,8 +54,25 @@ SOURCE_UNIT_SUMMARY_RE = re.compile(
     r"translated (\d+) simple functions; skipped (\d+) "
     r"unsupported or duplicate candidates"
 )
+BODY_DIAGNOSTIC_REASON_RE = re.compile(
+    r"^\s*'\s*c2fb body diagnostic \[([^\]\r\n]+)\]",
+    re.MULTILINE,
+)
 FREEBASIC_INCLUDE_RE = re.compile(
     r'^\s*#\s*include(?:\s+once)?\s+"([^"\r\n]+)"', re.IGNORECASE
+)
+FREEBASIC_PROCEDURE_INTERFACE_RE = re.compile(
+    r'^\s*(?:(?:private|public|static)\s+)?(?:declare\s+)?'
+    r'(?:function|sub)\s+([A-Za-z_][A-Za-z_0-9]*)\b',
+    re.IGNORECASE,
+)
+FREEBASIC_PROCEDURE_DEFINITION_RE = re.compile(
+    r'^\s*(?:(?:private|public|static)\s+)?'
+    r'(?:function|sub)\s+([A-Za-z_][A-Za-z_0-9]*)\b',
+    re.IGNORECASE,
+)
+FREEBASIC_PROCEDURE_ALIAS_RE = re.compile(
+    r'\balias\s+"([^"\r\n]+)"', re.IGNORECASE
 )
 UNIT_OPTION_KEYS = (
     "header_options",
@@ -62,6 +85,7 @@ SOURCE_INDEX_PROFILE_KEYS = (
     "fb_source_recursive",
     "fb_source_include_closure",
 )
+SOURCE_UNIT_PROFILE_KEYS = ("no_forward_declarations",)
 MANAGED_BODY_OPTIONS = (
     "--fb-source-directory",
     "--fb-source-dir",
@@ -73,6 +97,12 @@ STATIC_OBJECT_BINDING = re.compile(
     r"^' c2fb static-object: ([A-Za-z_][A-Za-z_0-9]*)="
     r"([A-Za-z_][A-Za-z_0-9]*)$",
     re.MULTILINE,
+)
+STATIC_OBJECT_ARRAY_DECLARATION = re.compile(
+    r"^\s*(?:Private\s+)?Dim\s+Shared\s+"
+    r"([A-Za-z_][A-Za-z_0-9]*)\s*\(\s*(\d+)\s+To\s+(\d+)\s*\)"
+    r"\s+As\s+(.+?)(?:\s*=\s*.*)?\s*$",
+    re.IGNORECASE,
 )
 FREEBASIC_CALLBACK_TYPE = re.compile(
     r"^\s*Type\s+([A-Za-z_][A-Za-z_0-9]*)\s+As\s+(?:Function|Sub)\b",
@@ -143,7 +173,10 @@ def load_unit_manifest(value):
         raise ValueError("source-unit manifest profiles must be a list")
 
     normalized_profiles = []
-    allowed_keys = {"pattern", *UNIT_OPTION_KEYS, *SOURCE_INDEX_PROFILE_KEYS}
+    allowed_keys = {
+        "pattern", *UNIT_OPTION_KEYS, *SOURCE_INDEX_PROFILE_KEYS,
+        *SOURCE_UNIT_PROFILE_KEYS,
+    }
     for profile_index, profile in enumerate(profiles):
         label = f"source-unit profile {profile_index}"
         if not isinstance(profile, dict) or "pattern" not in profile:
@@ -177,6 +210,10 @@ def load_unit_manifest(value):
             if not isinstance(option_value, bool):
                 raise ValueError(f"{label} {option_key} must be true or false")
             normalized[option_key] = option_value
+        option_value = profile.get("no_forward_declarations", False)
+        if not isinstance(option_value, bool):
+            raise ValueError(f"{label} no_forward_declarations must be true or false")
+        normalized["no_forward_declarations"] = option_value
         for option_key in UNIT_OPTION_KEYS:
             values = profile.get(option_key, [])
             if not isinstance(values, list) or any(
@@ -207,6 +244,7 @@ def options_for_source_unit(relative_path, profiles):
         "fb_source_patterns": [],
         "fb_source_recursive": False,
         "fb_source_include_closure": False,
+        "no_forward_declarations": False,
     }
     for profile in profiles:
         if not fnmatch.fnmatchcase(source_name, profile["pattern"]):
@@ -222,6 +260,10 @@ def options_for_source_unit(relative_path, profiles):
             source_index_options[option_key] = (
                 source_index_options[option_key] or profile[option_key]
             )
+        source_index_options["no_forward_declarations"] = (
+            source_index_options["no_forward_declarations"] or
+            profile["no_forward_declarations"]
+        )
     return options, source_index_options
 
 
@@ -247,6 +289,30 @@ def command_output(result, output_messages=None):
         sys.stderr.write(result.stderr)
         sys.stderr.flush()
     return result.returncode
+
+
+def run_converter_phase(command, phase, output_messages, progress_callback):
+    started = time.monotonic()
+    if progress_callback is not None:
+        progress_callback(phase, "started")
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False
+        )
+    except OSError:
+        if progress_callback is not None:
+            elapsed = time.monotonic() - started
+            progress_callback(phase, f"failed to start after {elapsed:.1f}s")
+        raise
+
+    if progress_callback is not None:
+        elapsed = time.monotonic() - started
+        if result.returncode == 0:
+            status = "complete"
+        else:
+            status = f"failed with exit code {result.returncode}"
+        progress_callback(phase, f"{status} after {elapsed:.1f}s")
+    return command_output(result, output_messages)
 
 
 def copy_or_link(source, target):
@@ -322,18 +388,102 @@ def freebasic_module_body(interface, base_directory):
     return implementation
 
 
+def freebasic_procedure_names(source, definitions_only):
+    """Read procedure names and aliases from interface or implementation lines."""
+    pattern = (
+        FREEBASIC_PROCEDURE_DEFINITION_RE if definitions_only
+        else FREEBASIC_PROCEDURE_INTERFACE_RE
+    )
+    try:
+        lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as error:
+        raise ValueError(
+            f"cannot read indexed FreeBASIC source {source}: {error}"
+        ) from error
+
+    names = set()
+    for line in lines:
+        match = pattern.match(line)
+        if match is None:
+            continue
+        names.add(match.group(1).casefold())
+        alias = FREEBASIC_PROCEDURE_ALIAS_RE.search(line)
+        if alias is not None:
+            names.add(alias.group(1).casefold())
+    return names
+
+
+def freebasic_procedure_owners(body_sources, base_directory):
+    """Map interface declarations to unique implementations that include them."""
+    owners = {}
+    name_cache = {}
+    include_cache = {}
+
+    def procedure_names(source, definitions_only):
+        cache_key = (source, definitions_only)
+        if cache_key not in name_cache:
+            name_cache[cache_key] = freebasic_procedure_names(
+                source, definitions_only
+            )
+        return name_cache[cache_key]
+
+    def included_sources(source):
+        if source not in include_cache:
+            include_cache[source] = freebasic_include_dependencies(
+                source, base_directory
+            )
+        return include_cache[source]
+
+    for source in body_sources:
+        definitions = procedure_names(source, definitions_only=True)
+        if not definitions:
+            continue
+
+        pending = [source]
+        visited = {source}
+        while pending:
+            included_source = pending.pop()
+            for dependency in included_sources(included_source):
+                if dependency in visited:
+                    continue
+                visited.add(dependency)
+                pending.append(dependency)
+                if dependency.suffix.casefold() != ".bi":
+                    continue
+                for name in definitions & procedure_names(
+                    dependency, definitions_only=False
+                ):
+                    owners.setdefault(name, set()).add(source)
+    return {
+        name: next(iter(source_paths))
+        for name, source_paths in owners.items()
+        if len(source_paths) == 1
+    }
+
+
 def collect_binding_sources(base_directory, recursive, patterns=(), include_closure=False):
     if base_directory is None:
         return (), 0, 0
 
     base_directory = Path(base_directory).resolve()
-    iterator = base_directory.rglob("*") if recursive else base_directory.iterdir()
+    iterator = (
+        base_directory.rglob("*")
+        if recursive or include_closure else base_directory.iterdir()
+    )
     selected = {}
+    body_sources = []
     pattern_match_count = 0
     for source in iterator:
         indexed_source = indexed_body_source_path(source, base_directory)
         if indexed_source is None:
             continue
+        if indexed_source.suffix.lower() == ".bas":
+            body_sources.append(indexed_source)
+            if len(body_sources) > MAX_INDEXED_BODY_SOURCE_FILES:
+                raise ValueError(
+                    "FreeBASIC procedure-owner index exceeds the configured "
+                    f"source limit of {MAX_INDEXED_BODY_SOURCE_FILES}"
+                )
         relative = indexed_source.relative_to(base_directory)
         if not binding_source_matches(relative, patterns):
             continue
@@ -352,6 +502,9 @@ def collect_binding_sources(base_directory, recursive, patterns=(), include_clos
 
     initial_count = len(selected)
     if include_closure:
+        procedure_owners = freebasic_procedure_owners(
+            body_sources, base_directory
+        )
         pending = list(selected.values())
         visited = set(selected.values())
         while pending:
@@ -360,6 +513,13 @@ def collect_binding_sources(base_directory, recursive, patterns=(), include_clos
             module_body = freebasic_module_body(source, base_directory)
             if module_body is not None:
                 dependencies.append(module_body)
+            if source.suffix.casefold() == ".bi":
+                for procedure_name in freebasic_procedure_names(
+                    source, definitions_only=False
+                ):
+                    owner = procedure_owners.get(procedure_name)
+                    if owner is not None:
+                        dependencies.append(owner)
             for dependency in dependencies:
                 if dependency in visited:
                     continue
@@ -379,7 +539,8 @@ def collect_binding_sources(base_directory, recursive, patterns=(), include_clos
 
 def stage_binding_sources(base_directory, overlay_directory,
                           local_type_context, recursive, patterns=(),
-                          include_closure=False):
+                          include_closure=False,
+                          include_local_type_context=True):
     overlay_directory.mkdir(parents=True, exist_ok=True)
     selected_sources, selected_count, dependency_count = collect_binding_sources(
         base_directory, recursive, patterns, include_closure
@@ -395,13 +556,14 @@ def stage_binding_sources(base_directory, overlay_directory,
                 )
             copy_or_link(source, overlay_directory / relative)
 
-    local_target = overlay_directory / local_type_context.name
-    if local_target.exists():
-        raise ValueError(
-            f"local type-context filename conflicts in the source overlay: "
-            f"{local_target.name}"
-        )
-    copy_or_link(local_type_context, local_target)
+    if include_local_type_context:
+        local_target = overlay_directory / local_type_context.name
+        if local_target.exists():
+            raise ValueError(
+                f"local type-context filename conflicts in the source overlay: "
+                f"{local_target.name}"
+            )
+        copy_or_link(local_type_context, local_target)
     return selected_count, dependency_count
 
 
@@ -427,6 +589,26 @@ def ensure_type_context_include(candidate_path, type_context_name):
             -1,
         )
         include_position = comment_end + 1
+    lines.insert(include_position, include_line + "\n")
+    candidate_path.write_text("".join(lines), encoding="utf-8")
+
+
+def ensure_crt_stdio_include(candidate_path):
+    """Resolve mapped C fpos_t through FreeBASIC's CRT ABI declaration."""
+    source = candidate_path.read_text(encoding="utf-8", errors="replace")
+    include_line = '#include once "crt/stdio.bi"'
+    if re.search(r"\bfpos_t\b", source) is None or include_line in source:
+        return
+
+    lines = source.splitlines(keepends=True)
+    include_positions = [
+        index for index, line in enumerate(lines)
+        if line.lstrip().startswith("#include once ")
+    ]
+    if include_positions:
+        include_position = max(include_positions) + 1
+    else:
+        include_position = 0
     lines.insert(include_position, include_line + "\n")
     candidate_path.write_text("".join(lines), encoding="utf-8")
 
@@ -508,16 +690,44 @@ def move_callback_static_objects_to_body(type_context_path):
 
 def static_object_bindings(type_context_path):
     source = type_context_path.read_text(encoding="utf-8", errors="replace")
+    lines = source.splitlines()
     bindings = {}
-    for source_name, freebasic_name in STATIC_OBJECT_BINDING.findall(source):
-        previous_name = bindings.get(source_name)
-        if previous_name is not None and previous_name != freebasic_name:
+    for line_index, line in enumerate(lines):
+        marker = STATIC_OBJECT_BINDING.match(line)
+        if marker is None:
+            continue
+        source_name, freebasic_name = marker.groups()
+        previous = bindings.get(source_name)
+        if previous is not None and previous[0] != freebasic_name:
             raise ValueError(
                 "local type context maps one C static object to multiple "
                 f"FreeBASIC names: {source_name}"
             )
-        bindings[source_name] = freebasic_name
-    return tuple(sorted(bindings.items()))
+        freebasic_type = ""
+        array_count = 0
+        for declaration_line in lines[line_index + 1:]:
+            if STATIC_OBJECT_BINDING.match(declaration_line):
+                break
+            declaration = STATIC_OBJECT_ARRAY_DECLARATION.match(
+                declaration_line
+            )
+            if declaration is None:
+                continue
+            declared_name, lower_bound, upper_bound, declared_type = (
+                declaration.groups()
+            )
+            if declared_name != freebasic_name or int(lower_bound) != 0:
+                continue
+            array_count = int(upper_bound) + 1
+            freebasic_type = declared_type.strip()
+            break
+        bindings[source_name] = (
+            freebasic_name, freebasic_type, array_count
+        )
+    return tuple(
+        (source_name, *binding)
+        for source_name, binding in sorted(bindings.items())
+    )
 
 
 def unsupported_thread_local_objects(type_context_path):
@@ -525,7 +735,9 @@ def unsupported_thread_local_objects(type_context_path):
     return tuple(sorted(set(THREAD_LOCAL_OBJECT_SKIP.findall(source))))
 
 
-def run_source_unit(arguments, output_messages=None):
+def run_source_unit(
+    arguments, output_messages=None, progress_callback=None
+):
     source = resolve_existing_file(arguments.source, "C source")
     converter = resolve_converter(arguments.converter)
     candidate = resolve_output_file(arguments.candidate, "candidate output")
@@ -582,6 +794,7 @@ def run_source_unit(arguments, output_messages=None):
                 str(staged_type_context),
                 *arguments.header_options,
                 "--exclude=*",
+                "--exclude-proc=*",
                 "--preserve-type-dependencies",
             ]
             # Included C bodies can refer to file-static objects that do not
@@ -597,11 +810,12 @@ def run_source_unit(arguments, output_messages=None):
                     "--include-static-objects",
                     "--private-static-objects",
                 ])
-            header_command.extend([
-                "--emit-source=" + source_pattern,
+            header_command.append("--emit-source=" + source_pattern)
+            if not arguments.no_forward_declarations:
                 # Keep pointer fields in selected records valid when their
                 # tags are completed in a filtered or unselected header.
-                "--forward-decl=*",
+                header_command.append("--forward-decl=*")
+            header_command.extend([
                 arguments.compiler,
                 *arguments.header_compiler_options,
             ])
@@ -609,12 +823,18 @@ def run_source_unit(arguments, output_messages=None):
                 # Body candidates can access records defined by included
                 # headers. The default source filter keeps unrelated header
                 # declarations out, so opt in to their type layouts only.
-                header_command.append("--emit-source=*")
-            result = subprocess.run(
-                header_command, capture_output=True, text=True, check=False
+                # Keep procedure prototypes out of the local type context so
+                # they cannot collide with generated procedure definitions.
+                header_command.extend([
+                    "--exclude-proc=*",
+                    "--emit-source=*",
+                ])
+            header_return_code = run_converter_phase(
+                header_command, "generic-header", output_messages,
+                progress_callback,
             )
-            if command_output(result, output_messages) != 0:
-                return result.returncode
+            if header_return_code != 0:
+                return header_return_code
             if not staged_type_context.is_file() or \
                staged_type_context.stat().st_size == 0:
                 raise ValueError("C2FB produced no local type context")
@@ -655,6 +875,7 @@ def run_source_unit(arguments, output_messages=None):
                 arguments.fb_source_recursive,
                 arguments.fb_source_patterns,
                 arguments.fb_source_include_closure,
+                include_local_type_context=True,
             )
             if arguments.fb_source_include_closure:
                 message = (
@@ -675,7 +896,13 @@ def run_source_unit(arguments, output_messages=None):
                 *arguments.body_options,
                 *(
                     "--reuse-static-object=" + source_name + "=" + freebasic_name
-                    for source_name, freebasic_name in object_bindings
+                    for source_name, freebasic_name, _, _ in object_bindings
+                ),
+                *(
+                    "--reuse-static-object-layout=" + source_name + "=" +
+                    freebasic_type + "," + str(array_count)
+                    for source_name, _, freebasic_type, array_count in object_bindings
+                    if freebasic_type and array_count > 0
                 ),
                 arguments.compiler,
                 *arguments.body_compiler_options,
@@ -683,14 +910,15 @@ def run_source_unit(arguments, output_messages=None):
             ]
             if arguments.fb_source_recursive or arguments.fb_source_include_closure:
                 body_command.append("--fb-source-recursive")
-            result = subprocess.run(
-                body_command, capture_output=True, text=True, check=False
+            body_return_code = run_converter_phase(
+                body_command, "body", output_messages, progress_callback
             )
-            if command_output(result, output_messages) != 0:
-                return result.returncode
+            if body_return_code != 0:
+                return body_return_code
             if not staged_candidate.is_file() or staged_candidate.stat().st_size == 0:
                 raise ValueError("C2FB produced no body candidate")
             ensure_type_context_include(staged_candidate, type_context_name)
+            ensure_crt_stdio_include(staged_candidate)
 
             backup_type_context = staging / "previous-type-context"
             type_context_was_present = (
@@ -731,6 +959,9 @@ def run_source_unit(arguments, output_messages=None):
 def run_source_tree(arguments):
     source_directory = Path(arguments.source).resolve()
     output_directory = resolve_output_file(arguments.candidate, "candidate directory")
+    report_path = None
+    if arguments.report_json is not None:
+        report_path = resolve_output_file(arguments.report_json, "JSON report")
     if not source_directory.is_dir():
         raise ValueError(f"C source directory does not exist: {source_directory}")
     source_patterns = []
@@ -744,22 +975,15 @@ def run_source_tree(arguments):
             )
         source_patterns.append(normalized)
     unit_profiles = load_unit_manifest(arguments.unit_manifest)
-    has_source_index_profile = any(
-        profile["fb_source_patterns"] or
-        profile["fb_source_recursive"] or
-        profile["fb_source_include_closure"]
-        for profile in unit_profiles
-    )
-    if has_source_index_profile and not arguments.fb_source_directory:
-        raise ValueError(
-            "FreeBASIC source-index profile options require "
-            "--fb-source-directory"
-        )
     if path_is_within(output_directory, source_directory) or \
        path_is_within(source_directory, output_directory):
         raise ValueError(
             "candidate and source directories must not overlap"
         )
+    if report_path is not None and path_is_within(report_path, source_directory):
+        raise ValueError("JSON report must be outside the C source directory")
+    if report_path == output_directory:
+        raise ValueError("JSON report path must name a file outside the candidate directory")
 
     base_directory = None
     if arguments.fb_source_directory:
@@ -772,6 +996,11 @@ def run_source_tree(arguments):
             raise ValueError(
                 "candidate directory must be outside the indexed FreeBASIC "
                 f"source directory: {base_directory}"
+            )
+        if report_path is not None and path_is_within(report_path, base_directory):
+            raise ValueError(
+                "JSON report must be outside the indexed FreeBASIC source "
+                f"directory: {base_directory}"
             )
 
     source_files = []
@@ -799,6 +1028,22 @@ def run_source_tree(arguments):
             f"source tree contains more than {MAX_SOURCE_TREE_FILES} C files"
         )
 
+    has_source_index_profile = False
+    for source in source_files:
+        _, source_options = options_for_source_unit(
+            source.relative_to(source_directory), unit_profiles
+        )
+        if source_options["fb_source_patterns"] or \
+           source_options["fb_source_recursive"] or \
+           source_options["fb_source_include_closure"]:
+            has_source_index_profile = True
+            break
+    if has_source_index_profile and not arguments.fb_source_directory:
+        raise ValueError(
+            "selected source-unit profile options require "
+            "--fb-source-directory"
+        )
+
     output_paths = set()
     for source in source_files:
         relative = source.relative_to(source_directory)
@@ -806,11 +1051,18 @@ def run_source_tree(arguments):
             output_directory / relative.parent /
             f"{relative.stem}_candidates.bas"
         ).resolve()
-        if candidate in output_paths:
+        type_context = candidate.with_name(
+            candidate.stem + "_types.bi"
+        )
+        if candidate in output_paths or type_context in output_paths:
             raise ValueError(f"multiple C sources map to candidate {candidate}")
         output_paths.add(candidate)
+        output_paths.add(type_context)
+    if report_path is not None and report_path in output_paths:
+        raise ValueError("JSON report path conflicts with a source-unit output")
 
     output_directory.mkdir(parents=True, exist_ok=True)
+    progress_lock = threading.Lock()
 
     def process_source(source):
         relative = source.relative_to(source_directory)
@@ -842,9 +1094,26 @@ def run_source_tree(arguments):
             arguments.fb_source_include_closure or
             profile_source_index_options["fb_source_include_closure"]
         )
+        unit_arguments.no_forward_declarations = (
+            arguments.no_forward_declarations or
+            profile_source_index_options["no_forward_declarations"]
+        )
         output_messages = []
+        progress_callback = None
+        if arguments.progress:
+            def report_phase(phase, status):
+                with progress_lock:
+                    sys.stderr.write(
+                        "c2fb source tree: "
+                        f"{relative.as_posix()}: {phase} {status}\n"
+                    )
+                    sys.stderr.flush()
+
+            progress_callback = report_phase
         try:
-            result = run_source_unit(unit_arguments, output_messages)
+            result = run_source_unit(
+                unit_arguments, output_messages, progress_callback
+            )
         except (OSError, ValueError) as error:
             output_messages.append((
                 "",
@@ -853,14 +1122,64 @@ def run_source_tree(arguments):
             result = 1
         return relative, result, output_messages
 
+    unit_reports = {}
+    body_diagnostic_counts = Counter()
+
     def report_result(result):
         nonlocal failures, translated_function_count, skipped_candidate_count
-        _, return_code, output_messages = result
+        nonlocal progress_completed
+        relative, return_code, output_messages = result
+        translated_count = 0
+        skipped_count = 0
+        error_messages = []
+        for output_text, error_text in output_messages:
+            for match in SOURCE_UNIT_SUMMARY_RE.finditer(output_text):
+                translated_count += int(match.group(1))
+                skipped_count += int(match.group(2))
+            if error_text.strip():
+                error_messages.append(error_text.strip())
+        candidate_relative = relative.with_name(
+            relative.stem + "_candidates.bas"
+        )
+        candidate_path = output_directory / candidate_relative
+        unit_body_diagnostic_counts = Counter()
+        if return_code == 0 and candidate_path.is_file():
+            candidate_text = candidate_path.read_text(
+                encoding="utf-8", errors="replace"
+            )
+            unit_body_diagnostic_counts.update(
+                BODY_DIAGNOSTIC_REASON_RE.findall(candidate_text)
+            )
+        body_diagnostic_counts.update(unit_body_diagnostic_counts)
+        type_context_relative = relative.with_name(
+            relative.stem + "_candidates_types.bi"
+        )
+        unit_report = {
+            "source": relative.as_posix(),
+            "candidate": candidate_relative.as_posix(),
+            "type_context": type_context_relative.as_posix(),
+            "status": "generated" if return_code == 0 else "failed",
+            "return_code": return_code,
+            "translated_simple_functions": translated_count,
+            "unsupported_or_duplicate_candidates": skipped_count,
+            "body_diagnostic_counts": dict(
+                sorted(unit_body_diagnostic_counts.items())
+            ),
+        }
+        if error_messages:
+            unit_report["errors"] = error_messages
+        unit_reports[relative.as_posix()] = unit_report
+        translated_function_count += translated_count
+        skipped_candidate_count += skipped_count
+        if arguments.progress:
+            progress_completed += 1
+            status = "complete" if return_code == 0 else "failed"
+            sys.stderr.write(
+                f"c2fb source tree: {progress_completed}/"
+                f"{len(source_files)} {status}: {relative.as_posix()}\n"
+            )
         for output_text, error_text in output_messages:
             if output_text:
-                for match in SOURCE_UNIT_SUMMARY_RE.finditer(output_text):
-                    translated_function_count += int(match.group(1))
-                    skipped_candidate_count += int(match.group(2))
                 sys.stdout.write(output_text)
             if error_text:
                 sys.stderr.write(error_text)
@@ -872,16 +1191,100 @@ def run_source_tree(arguments):
     failures = 0
     translated_function_count = 0
     skipped_candidate_count = 0
+    progress_completed = 0
     jobs = min(arguments.jobs, len(source_files))
+    if arguments.progress:
+        sys.stderr.write(
+            f"c2fb source tree: starting {len(source_files)} C files; "
+            f"jobs {jobs}\n"
+        )
+        sys.stderr.flush()
+
     if jobs == 1:
         for source in source_files:
             report_result(process_source(source))
     else:
         with ThreadPoolExecutor(max_workers=jobs) as executor:
-            for offset in range(0, len(source_files), jobs):
-                batch = source_files[offset:offset + jobs]
-                for result in executor.map(process_source, batch):
-                    report_result(result)
+            if arguments.progress:
+                pending = {}
+                next_source = 0
+                while next_source < min(jobs, len(source_files)):
+                    future = executor.submit(
+                        process_source, source_files[next_source])
+                    pending[future] = next_source
+                    next_source += 1
+
+                while pending:
+                    completed, _ = wait(
+                        pending, return_when=FIRST_COMPLETED)
+                    for future in sorted(completed, key=pending.get):
+                        result = future.result()
+                        del pending[future]
+                        report_result(result)
+                        if next_source < len(source_files):
+                            next_future = executor.submit(
+                                process_source, source_files[next_source])
+                            pending[next_future] = next_source
+                            next_source += 1
+            else:
+                for offset in range(0, len(source_files), jobs):
+                    batch = source_files[offset:offset + jobs]
+                    for result in executor.map(process_source, batch):
+                        report_result(result)
+
+    if report_path is not None:
+        ordered_units = [
+            unit_reports[source.relative_to(source_directory).as_posix()]
+            for source in source_files
+        ]
+        generated_count = sum(
+            unit["status"] == "generated" for unit in ordered_units
+        )
+        units_with_translations = sum(
+            unit["translated_simple_functions"] > 0 for unit in ordered_units
+        )
+        report = {
+            "version": 1,
+            "totals": {
+                "source_files": len(source_files),
+                "generated_candidate_files": generated_count,
+                "failed_source_files": failures,
+                "files_with_translated_functions": units_with_translations,
+                "translated_simple_functions": translated_function_count,
+                "unsupported_or_duplicate_candidates": skipped_candidate_count,
+                "body_diagnostic_counts": dict(
+                    sorted(body_diagnostic_counts.items())
+                ),
+            },
+            "units": ordered_units,
+        }
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{report_path.name}.", suffix=".tmp",
+            dir=report_path.parent,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump(report, stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+            os.replace(temporary_name, report_path)
+        except BaseException:
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+            raise
+        print(f"c2fb source tree: wrote JSON report {report_path}")
+
+    if body_diagnostic_counts:
+        ranked_diagnostics = sorted(
+            body_diagnostic_counts.items(),
+            key=lambda item: (-item[1], item[0]),
+        )
+        diagnostic_summary = ", ".join(
+            f"{reason}={count}" for reason, count in ranked_diagnostics
+        )
+        print(f"c2fb source tree: body diagnostic reasons: {diagnostic_summary}")
 
     print(
         f"c2fb source tree: processed {len(source_files)} C files; "
@@ -913,7 +1316,29 @@ def main():
             f"(1-{MAX_SOURCE_TREE_JOBS}; default: 1)"
         ),
     )
+    parser.add_argument(
+        "--progress", action="store_true",
+        help=(
+            "with --tree, report converter phases and completed source units "
+            "on stderr as work finishes"
+        ),
+    )
+    parser.add_argument(
+        "--report-json", type=Path,
+        help=(
+            "with --tree, write per-source candidate counts, body diagnostic "
+            "histograms, and failures as a versioned JSON report"
+        ),
+    )
     parser.add_argument("--fb-source-directory")
+    parser.add_argument(
+        "--no-forward-declarations", action="store_true",
+        help=(
+            "omit the default --forward-decl=* request from the local type "
+            "context; use --header-option=--forward-decl=Pattern when only "
+            "specific incomplete tags are needed"
+        ),
+    )
     parser.add_argument("--fb-source-recursive", action="store_true")
     parser.add_argument(
         "--fb-source-pattern", dest="fb_source_patterns", action="append",
@@ -967,6 +1392,10 @@ def main():
             )
     if arguments.source_patterns and not arguments.tree:
         parser.error("--source-pattern requires --tree")
+    if arguments.progress and not arguments.tree:
+        parser.error("--progress requires --tree")
+    if arguments.report_json is not None and not arguments.tree:
+        parser.error("--report-json requires --tree")
     if arguments.jobs < 1 or arguments.jobs > MAX_SOURCE_TREE_JOBS:
         parser.error(f"--jobs must be between 1 and {MAX_SOURCE_TREE_JOBS}")
     if arguments.jobs != 1 and not arguments.tree:

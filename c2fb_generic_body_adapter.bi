@@ -26,8 +26,10 @@ Private Sub ParseC2fbGenericBodyOptions( _
     ByRef request As C2fbGenericBodyInputModel _
 )
     ResetGenericTypeOverridesInPolicy(translation.genericC.policy)
+    ResetGenericArraySizeOverridesInPolicy(translation.genericC.policy)
     ResetGenericSymbolRenamesInPolicy(translation.genericC.policy)
     ResetGenericSymbolExcludesInPolicy(translation.genericC.policy)
+    translation.genericC.policy.generatedNamePrefix = "c2fb_"
     translation.genericC.policy.procedureNamePrefix = ""
     translation.genericC.policy.procedureNamePrefixMatched = 0
     ResetC2fbReplacementRules(translation.genericC.policy)
@@ -38,11 +40,13 @@ Private Sub ParseC2fbGenericBodyOptions( _
     request.bodyRequest.translationOptions.keepUnresolvedDependencies = 0
     request.bodyRequest.translationOptions.includeExistingBodies = 0
     request.bodyRequest.translationOptions.includeHeaderInlineBodies = 0
-    request.bodyRequest.translationOptions.includeHeaderInlineBodyNames = ""
+    request.bodyRequest.translationOptions.includeHeaderBodyNames = ""
     request.bodyRequest.translationOptions.includeIncludedCSourceBodies = 0
     request.bodyRequest.translationOptions.includeGlobalDefinitions = 0
+    request.bodyRequest.translationOptions.profileTimings = 0
     request.bodyRequest.translationOptions.assumeSingleThreadedAtomics = 0
     request.bodyRequest.translationOptions.atomicMutexRuntime = 0
+    request.bodyRequest.translationOptions.assumeZeroStaticAggregates = 0
     Dim expandedArguments As C2fbArgumentListModel
     Dim responseStack(0 To MAX_GENERIC_RESPONSE_DEPTH - 1) As String
     For sourceArgumentIndex As Long = 0 To request.argumentList.itemCount - 1
@@ -125,6 +129,11 @@ Private Sub ParseC2fbGenericBodyOptions( _
                 translation.genericC.policy, _
                 Mid(argumentText, Len("--reuse-static-object=") + 1), _
                 C2FB_SYMBOL_RENAME_STATIC_OBJECT_REUSE)
+        ElseIf Left(argumentText, Len("--reuse-static-object-layout=")) = _
+               "--reuse-static-object-layout=" Then
+            ParseGenericStaticObjectLayoutArgumentInPolicy( _
+                translation.genericC.policy, _
+                Mid(argumentText, Len("--reuse-static-object-layout=") + 1))
         ElseIf argumentText = "--type-map" Then
             argumentIndex += 1
             If argumentIndex >= expandedArguments.itemCount Then _
@@ -132,6 +141,41 @@ Private Sub ParseC2fbGenericBodyOptions( _
             ParseGenericTypeMapArgumentInPolicy(translation.genericC.policy, expandedArguments.values(argumentIndex))
         ElseIf Left(argumentText, 11) = "--type-map=" Then
             ParseGenericTypeMapArgumentInPolicy(translation.genericC.policy, Mid(argumentText, 12))
+        ElseIf argumentText = "--array-size" Then
+            argumentIndex += 1
+            If argumentIndex >= expandedArguments.itemCount Then _
+                ReportError("--array-size requires CName=Count")
+            ParseGenericArraySizeArgumentInPolicy( _
+                translation.genericC.policy, expandedArguments.values(argumentIndex))
+        ElseIf Left(argumentText, 13) = "--array-size=" Then
+            ParseGenericArraySizeArgumentInPolicy( _
+                translation.genericC.policy, Mid(argumentText, 14))
+        ElseIf argumentText = "--target-profile" Then
+            argumentIndex += 1
+            If argumentIndex >= expandedArguments.itemCount Then _
+                ReportError("--target-profile requires generic or sqlite")
+            Select Case LCase(expandedArguments.values(argumentIndex))
+            Case "generic"
+                request.bodyRequest.translationOptions.targetProfile = _
+                    C2FB_TARGET_GENERIC
+            Case "sqlite"
+                request.bodyRequest.translationOptions.targetProfile = _
+                    C2FB_TARGET_SQLITE
+            Case Else
+                ReportError("--target-profile requires generic or sqlite")
+            End Select
+        ElseIf Left(argumentText, Len("--target-profile=")) = _
+               "--target-profile=" Then
+            Select Case LCase(Mid(argumentText, Len("--target-profile=") + 1))
+            Case "generic"
+                request.bodyRequest.translationOptions.targetProfile = _
+                    C2FB_TARGET_GENERIC
+            Case "sqlite"
+                request.bodyRequest.translationOptions.targetProfile = _
+                    C2FB_TARGET_SQLITE
+            Case Else
+                ReportError("--target-profile requires generic or sqlite")
+            End Select
         ElseIf argumentText = "--typedef-hint" OrElse _
                argumentText = "-typedefhint" Then
             argumentIndex += 1
@@ -185,18 +229,24 @@ Private Sub ParseC2fbGenericBodyOptions( _
         ElseIf argumentText = "--include-header-inline-bodies" Then
             request.bodyRequest.translationOptions.includeHeaderInlineBodies = -1
         ElseIf Left(argumentText, Len("--include-header-inline-body=")) = _
-               "--include-header-inline-body=" Then
-            Dim inlineBodyName As String = Trim(Mid( _
-                argumentText, Len("--include-header-inline-body=") + 1))
-            If IsIdentifierToken(inlineBodyName) = 0 Then _
-                ReportError("--include-header-inline-body requires a C function name")
-            Dim inlineBodyNameKey As String = _
-                "|" & LCase(inlineBodyName) & "|"
+               "--include-header-inline-body=" OrElse _
+               Left(argumentText, Len("--include-header-body=")) = _
+               "--include-header-body=" Then
+            Dim optionPrefix As String = "--include-header-body="
+            If Left(argumentText, Len("--include-header-inline-body=")) = _
+               "--include-header-inline-body=" Then _
+                optionPrefix = "--include-header-inline-body="
+            Dim headerBodyName As String = Trim(Mid( _
+                argumentText, Len(optionPrefix) + 1))
+            If IsIdentifierToken(headerBodyName) = 0 Then _
+                ReportError(optionPrefix & " requires a C function name")
+            Dim headerBodyNameKey As String = _
+                "|" & LCase(headerBodyName) & "|"
             If InStr( _
-                request.bodyRequest.translationOptions.includeHeaderInlineBodyNames, _
-                inlineBodyNameKey) = 0 Then _
-                request.bodyRequest.translationOptions.includeHeaderInlineBodyNames &= _
-                    inlineBodyNameKey
+                request.bodyRequest.translationOptions.includeHeaderBodyNames, _
+                headerBodyNameKey) = 0 Then _
+                request.bodyRequest.translationOptions.includeHeaderBodyNames &= _
+                    headerBodyNameKey
             request.bodyRequest.translationOptions.sourceMapMode = _
                 C2FB_SOURCE_MAP_PREPROCESSOR_MARKERS
         ElseIf argumentText = "--include-global-definitions" Then
@@ -244,6 +294,8 @@ Private Sub ParseC2fbGenericBodyOptions( _
             If includeCValue <> 0 Then _
                 request.bodyRequest.translationOptions.sourceMapMode = _
                     C2FB_SOURCE_MAP_PREPROCESSOR_MARKERS
+        ElseIf argumentText = "--profile-timings" Then
+            request.bodyRequest.translationOptions.profileTimings = -1
         ElseIf argumentText = "--assume-single-threaded-atomics" Then
             request.bodyRequest.translationOptions.assumeSingleThreadedAtomics = -1
         ElseIf Left(argumentText, Len("--assume-single-threaded-atomics=")) = _
@@ -268,6 +320,19 @@ Private Sub ParseC2fbGenericBodyOptions( _
                 ReportError("--atomic-mutex must be 0 or 1")
             request.bodyRequest.translationOptions.atomicMutexRuntime = _
                 atomicMutexValue
+        ElseIf argumentText = "--assume-zero-static-aggregates" Then
+            request.bodyRequest.translationOptions.assumeZeroStaticAggregates = -1
+        ElseIf Left(argumentText, Len("--assume-zero-static-aggregates=")) = _
+               "--assume-zero-static-aggregates=" Then
+            Dim zeroAggregateText As String = Mid( _
+                argumentText, Len("--assume-zero-static-aggregates=") + 1)
+            Dim zeroAggregateValue As Long
+            If zeroAggregateText = "" OrElse _
+               ParseC2fbBooleanValue( _
+                   zeroAggregateText, 0, zeroAggregateValue) = 0 Then _
+                ReportError("--assume-zero-static-aggregates must be 0 or 1")
+            request.bodyRequest.translationOptions.assumeZeroStaticAggregates = _
+                zeroAggregateValue
         Else
             If argumentText = "-o" Then _
                 ReportError("the C preprocessor output path is managed by C2FB")
@@ -352,7 +417,55 @@ Private Function WriteGenericAtomicMutexShim(ByVal shimPath As String) As Long
     Return CInt(FileLengthIfPresent(shimPath) >= 0) * -1
 End Function
 
+Private Function CollectGenericBodyTargetMacros( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef request As C2fbGenericBodyInputModel, _
+    ByVal temporaryPrefix As String, ByVal timePart As String, _
+    ByVal atomicShimPath As String _
+) As Long
+    Dim probePath As String
+    Dim macroTablePath As String
+    For attempt As Long = 0 To 127
+        probePath = temporaryPrefix & ".c2fb-body-abi-probe-" & _
+                    timePart & "-" & Trim(Str(attempt)) & ".c"
+        macroTablePath = temporaryPrefix & ".c2fb-body-abi-macros-" & _
+                         timePart & "-" & Trim(Str(attempt)) & ".txt"
+        If FileLengthIfPresent(probePath) < 0 AndAlso _
+           FileLengthIfPresent(macroTablePath) < 0 Then Exit For
+        probePath = ""
+        macroTablePath = ""
+    Next
+    If probePath = "" OrElse macroTablePath = "" Then Return 0
+
+    Dim probeFileNumber As Long = FreeFile
+    If Open(probePath For Output As #probeFileNumber) <> 0 Then Return 0
+    Close #probeFileNumber
+
+    Dim preprocessRequest As C2fbPreprocessorRequestModel
+    preprocessRequest.compilerName = request.compilerName
+    preprocessRequest.compilerOptions = _
+        "-E -dM -x c" & request.compilerOptions
+    If atomicShimPath <> "" Then _
+        preprocessRequest.compilerOptions &= _
+            " -include " & ShellQuote(atomicShimPath)
+    preprocessRequest.inputPath = probePath
+    preprocessRequest.outputPath = macroTablePath
+    Dim preprocessResult As C2fbPreprocessorResultModel
+    If RunC2fbPreprocessor(preprocessRequest, preprocessResult) = 0 Then
+        If FileLengthIfPresent(probePath) >= 0 Then Kill probePath
+        If FileLengthIfPresent(macroTablePath) >= 0 Then Kill macroTablePath
+        Return 0
+    End If
+
+    Dim collectionResult As Long = CollectGenericHeaderMacrosInContext( _
+        translation, macroTablePath)
+    If FileLengthIfPresent(probePath) >= 0 Then Kill probePath
+    If FileLengthIfPresent(macroTablePath) >= 0 Then Kill macroTablePath
+    Return collectionResult
+End Function
+
 Private Function PreprocessGenericBodyFile( _
+    ByRef translation As C2fbTranslationContext, _
     ByVal inputPath As String, ByVal temporaryPrefix As String, _
     ByRef request As C2fbGenericBodyInputModel, _
     ByRef temporaryPath As String, _
@@ -406,6 +519,13 @@ Private Function PreprocessGenericBodyFile( _
         temporaryPath = ""
         Return 0
     End If
+    ' The body lowering stage needs the C compiler's target widths to compute
+    ' sizeof for mapped records. A body translation does not run generic-header
+    ' preprocessing, so collect the compiler's predefined macro table here.
+    ' Some preprocessors do not implement -dM; in that case ordinary bodies
+    ' still translate and expressions requiring an unknown ABI size are skipped.
+    CollectGenericBodyTargetMacros( _
+        translation, request, temporaryPrefix, timePart, atomicShimPath)
     If atomicShimPath <> "" AndAlso FileLengthIfPresent(atomicShimPath) >= 0 Then _
         Kill atomicShimPath
     Return -1
@@ -420,7 +540,7 @@ Private Sub TranslateGenericBodyFile( _
     Dim temporaryPath As String
     Dim preprocessResult As C2fbPreprocessorResultModel
     If PreprocessGenericBodyFile( _
-        request.bodyRequest.sourcePath, request.bodyRequest.outputPath, _
+        translation, request.bodyRequest.sourcePath, request.bodyRequest.outputPath, _
         request, temporaryPath, _
         preprocessResult) = 0 Then
         ReportC2fbPreprocessorFailure( _
@@ -468,7 +588,8 @@ Private Sub TranslateGenericBodyTree( _
         Dim temporaryPath As String
         Dim preprocessResult As C2fbPreprocessorResultModel
         If PreprocessGenericBodyFile( _
-            inputPath, outputPath, request, temporaryPath, preprocessResult) = 0 Then
+            translation, inputPath, outputPath, request, temporaryPath, _
+            preprocessResult) = 0 Then
             ReportC2fbPreprocessorFailure( _
                 translation, preprocessResult, "C preprocessing failed")
             End 1

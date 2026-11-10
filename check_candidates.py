@@ -198,6 +198,8 @@ def main():
     parser.add_argument("--fbc", default="fbc")
     parser.add_argument("--threadsafe", choices=("0", "1"), default="1")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--recursive", action="store_true",
+                        help="include candidate files in nested source directories")
     parser.add_argument("--per-procedure", action="store_true",
                         help="Check each procedure with its reachable generated helpers")
     args = parser.parse_args()
@@ -212,7 +214,11 @@ def main():
         parser.error(f"Invalid FreeBASIC compiler command: {error}")
     if not compiler_command:
         parser.error("FreeBASIC compiler command is empty")
-    files = sorted(args.directory.glob("*_candidates.bas"))
+    candidate_paths = (
+        args.directory.rglob("*_candidates.bas") if args.recursive else
+        args.directory.glob("*_candidates.bas")
+    )
+    files = sorted(candidate_paths)
     if not files:
         parser.error(f"No candidate files found in {args.directory}")
     report = args.report or args.directory / ("procedure-compile-report.csv" if args.per_procedure else "compile-report.csv")
@@ -234,6 +240,7 @@ def main():
                 "CandidateFile", "Functions", "SourceLocations", "Status", "Diagnostics")
             writer.writerow(columns)
             for index, candidate in enumerate(files):
+                candidate_name = candidate.relative_to(args.directory).as_posix()
                 original = candidate.read_text(encoding="utf-8")
                 preamble, procedures = split_procedures(original)
                 names = list(procedures)
@@ -242,10 +249,10 @@ def main():
                     if args.per_procedure else {}
                 if not names and not skipped:
                     if args.per_procedure:
-                        writer.writerow((candidate.name, "", "", "", "", "[]",
+                        writer.writerow((candidate_name, "", "", "", "", "[]",
                                          "No new bodies", ""))
                     else:
-                        writer.writerow((candidate.name, "[]", "[]", "No new bodies", ""))
+                        writer.writerow((candidate_name, "[]", "[]", "No new bodies", ""))
                     continue
                 targets = names if args.per_procedure else [None]
                 for target_index, target in enumerate(targets):
@@ -268,7 +275,7 @@ def main():
                     result = compile_candidate(
                         compiler_command, fb_source, args.threadsafe, input_path,
                         Path(directory) / f"candidate-{index}-{target_index}.o",
-                        candidate.name, target or "",
+                        candidate_name, target or "",
                         source_location(procedures[target]) if target is not None else None,
                         helpers, candidate.resolve().parent)
                     if target is not None:
@@ -290,12 +297,12 @@ def main():
                     else:
                         failed += 1
                         if not args.per_procedure:
-                            print(f"{candidate.name}: compile failed")
+                            print(f"{candidate_name}: compile failed")
                             print(result.diagnostics)
                 if args.per_procedure:
                     for name, item in skipped.items():
                         writer.writerow((
-                            candidate.name, name, item["source_path"],
+                            candidate_name, name, item["source_path"],
                             item["source_line"], item["source_column"], "[]",
                             "Translation skipped", item["diagnostics"],
                         ))

@@ -68,6 +68,9 @@ declarations, macro-origin locations, and active include directives with
 report source paths and include mappings can identify the defining header. It
 collects the selected active macro table with `cc -E -dM -x c`. Pass a compiler and
 preprocessor options to select include paths, defines, or another target.
+Pass `-v -v` to print elapsed times for declaration collection, record planning,
+layout analysis, and output emission. Single `-v` keeps the shorter command
+summary.
 Repeat `--c-include=Header.h` to force
 related C headers into the same preprocessing pass before the primary header;
 their declarations and macro state are collected into one output. Repeat
@@ -75,7 +78,11 @@ their declarations and macro state are collected into one output. Repeat
 plain C typedef names or built-in C types to FreeBASIC type names available
 before the generated file. For example, `--type-map=char=Byte` emits `Byte Ptr`
 for `char *` instead of `ZString Ptr`. Mapped pointer types retain their C
-pointer depth. Repeat `--typedef-hint=CName` (or `-typedefhint CName`) when a
+pointer depth. In `generic-header`, follow a matching type map with
+`--type-alignment=CName=Bytes` when an external FreeBASIC carrier's ABI
+alignment cannot be inferred from the C declaration. The value must be one of
+1, 2, 4, 8, or 16 bytes; C2FB uses it when calculating containing and nested
+record layouts. Repeat `--typedef-hint=CName` (or `-typedefhint CName`) when a
 C identifier is used as a typedef in an expression cast but its declaration is
 not visible to C2FB. The hint treats the same-named FreeBASIC type as the C
 type; use `--type-map` when its FreeBASIC name differs. A hint does not create
@@ -254,7 +261,9 @@ byte while C wide characters are four, so `--type-map=wchar_t=Long` can be
 needed there. Run the C preprocessor with options for the same target as the
 FreeBASIC compiler that will use the output. C built-ins map through FreeBASIC ABI
 types: `long` becomes `CLong`, and `size_t` becomes `UInteger`. The generated
-file includes `crt/stddef.bi`, `crt/long.bi`, and `crt/longdouble.bi`.
+file includes `crt/stddef.bi`, `crt/long.bi`, and `crt/longdouble.bi`. An explicit
+`--type-map=size_t=...` takes precedence for `c2fb_size_t`, so target profiles can
+preserve the source ABI spelling, such as `CULong` for Linux x86-64.
 By default, generic C2FB bindings keep fixed character arrays as byte storage.
 `--fbfrog-string-defaults` opts into FBFrog's automatic `char`/`wchar_t`
 typedef, pointer, and array treatment; the FBFrog script adapter enables this
@@ -338,6 +347,10 @@ build/c2fb generic-header include/widget.h widget.bi cc @fb_tools/c2fb/profiles/
 build/c2fb translate-simple-generic-c src/widget.c widget_candidates.bas cc -Iinclude --fb-source-directory=build/widget-bindings @fb_tools/c2fb/profiles/freebasic-linux-glibc-x86_64-body.rsp
 ```
 
+Pass `--profile-timings` to generic-body mode to report elapsed time for project
+catalog construction, declaration and symbol indexing, function lowering, and
+candidate filtering. It changes diagnostics only.
+
 Pass `@options.txt` in `generic-header` to load arguments from a response file.
 Each nonblank, noncomment line is one argument; split options such as `-I` and
 its path across two lines. Nested response files are supported, with paths
@@ -416,14 +429,14 @@ calling-convention attributes remain mapped, and packed attributes keep their
 record layout effect. Record-level `aligned(2)`, `aligned(4)`, and `aligned(8)`
 attributes are represented with a one-member union when no packing cap is
 active. A typedef carrying `aligned(N)` is emitted as an ordinary alias with a
-diagnostic because FreeBASIC cannot raise an alias's alignment without also
-changing its size. Objects using that alias may therefore have different
-alignment, and containing records may have different field offsets. Alignment
-on trailing objects remains unsupported. A record definition's trailing
-object and function declarators are lowered through the usual object and
-prototype paths. Anonymous aggregate results and direct objects also receive
-use-site type aliases, so the public FreeBASIC name reflects the declaration
-that exposes the otherwise unnamed C type.
+`Field = N` alignment when `N` raises the target type's natural alignment;
+the alias keeps its original `SizeOf`, and record members inherit that alignment.
+Lowering a typedef's alignment below its natural type alignment and alignment on
+trailing non-typedef objects remain unsupported and are reported. A record
+definition's trailing object and function declarators are lowered through the
+usual object and prototype paths. Anonymous aggregate results and direct
+objects also receive use-site type aliases, so the public FreeBASIC name
+reflects the declaration that exposes the otherwise unnamed C type.
 Enum types become `Long`, and supported enumerator values become namespaced
 FreeBASIC constants. Enum lists may end with C's permitted trailing comma.
 Anonymous enums emit their constants without requiring a tag or typedef. C2FB
@@ -436,12 +449,16 @@ forward expansion does not create invalid FreeBASIC constants. Simple
 object-like C type macros become `Type` aliases. Generic fixed array bounds can
 also fold `sizeof` of scalar, pointer, or fixed-array typedef types when the
 active C ABI provides their sizes. Record `sizeof` bounds remain unsupported.
-Direct decimal floating literals become `Single`, `Double`, or `CLongDouble`
-values. Long-double literals retain their decimal spelling until the CRT parses
-them, preserving the target's available precision. Hexadecimal floating
-literals and floating arithmetic expressions remain skipped.
-Simple casts of decimal floating literals to integer targets use C's
-truncation-toward-zero conversion.
+Direct decimal and hexadecimal floating literals in C body candidates become
+`Single`, `Double`, or `CLongDouble` according to their C suffix. The literal
+spelling is parsed by the target CRT before narrowing, preserving the target's
+available precision. Simple casts of these body literals to integer targets
+use C's truncation-toward-zero conversion. Object-like macro values support
+direct decimal and hexadecimal `Single` and `Double` constants. Hexadecimal
+macro constants are converted to bounded round-trip decimal literals, with at
+most 256 significand digits, 4,096 intermediate decimal digits, and a binary
+exponent magnitude of 8,192. Long-double macro values and macro arithmetic
+remain skipped.
 Quoted string macros become
 `StrPtr` expressions with static string storage; simple object-like aliases to
 those strings are preserved as macro aliases. Zero-argument function-like
@@ -477,8 +494,8 @@ Known-integer operands also support C `/` and `%`, lowered to FreeBASIC `\` and
 `Mod` with C's truncation-toward-zero behavior. Expressions with floating
 operands use the floating subset below, including when the C return type is
 integer; those return conversions also truncate toward zero. Floating
-expressions currently allow numeric literals, parameters, parentheses, and
-`+`, `-`, `*`, and `/`. Explicit casts from these supported floating
+expressions currently allow decimal or hexadecimal numeric literals, parameters,
+parentheses, and `+`, `-`, `*`, and `/`. Explicit casts from these supported floating
 expressions to integer types also truncate toward zero. Callback returns support
 identity, null, and direct
 function designators. Direct callback calls with simple supported arguments are
@@ -617,7 +634,10 @@ comma-separated or semicolon-separated sequences of assignments and declared
 function calls become scoped FreeBASIC macro blocks. Assignment targets must be
 macro parameters, declared scalar objects, or known direct record members.
 Leading `(void)` casts are removed when the remaining statement is supported.
-Chained assignments and other statement expressions remain skipped.
+The GNU `ignore_value` statement-expression shape that captures a direct
+function call in a `__typeof__` local and then discards that local is lowered
+to one call statement. Other chained assignments and statement expressions
+remain skipped when their evaluation or result cannot be preserved.
 Single `if (condition) one_call();` statement macros also lower to FreeBASIC
 `#macro` blocks when their condition and call can be translated. Call arguments
 support member access, pointer indexing, and simple arithmetic. Direct member
@@ -658,12 +678,15 @@ arrays use an aliased first-element declaration and an indexed
 macro, following fbfrog's strategy for arrays whose bound is not present in the
 header. Repeat `--array-size=CName[.field]=Count` to supply an integer
 constant from 1 to 2,147,483,647 for an unsized external array or flexible
-record member. A FreeBASIC `Len("...")`
-string literal expression is also accepted for fbfrog `-setarraysize`
-compatibility. C2FB then emits a fixed-bound `Extern` declaration. Unmatched
-size hints are called out in the generated file. For a flexible record member,
-the qualified `CRecord.field` form targets that member without applying the
-same hint to identically named fields in other records.
+record member. Generic-body mode also accepts qualified hints for block-local
+flexible-array record members. The emitted local field comment records the
+chosen extent; compare the resulting record layout with the active C ABI before
+using `sizeof` results. A FreeBASIC `Len("...")` string literal expression is
+also accepted for fbfrog `-setarraysize` compatibility. In generic-header mode,
+C2FB emits fixed-bound `Extern` declarations for external arrays and calls out
+unmatched size hints in the generated file. For a flexible record member, the
+qualified `CRecord.field` form targets that member without applying the same
+hint to identically named fields in other records.
 Hints also size flexible array members and the leading dimension of a
 multidimensional external array. A hinted flexible array member expands the
 FreeBASIC record size even though C `sizeof` excludes that trailing storage;
@@ -1004,6 +1027,9 @@ conditional definitions of the same function once, including declarations that
 return function pointers. It also skips upstream test-support sources; function
 port status starts as `Needs mapping` so it can be reconciled against the
 FreeBASIC source tree.
+Files are ordered by relative path within each extension group, so the generated
+index does not depend on filesystem enumeration. With `--include-headers`, C
+definitions remain first and header definitions are appended afterward.
 
 For function indexing, each `#if`/`#elif`/`#else` branch starts from its
 conditional group's structural state, so braces in one branch do not hide
@@ -1030,6 +1056,10 @@ pointer/scalar declarations, and comma-separated statement or
 statements use procedure-local targets. A `for` continue executes its increment
 before testing the condition again. Nested block and `for` scopes keep shadowed
 locals distinct.
+Body-local `unused`, `maybe_unused`, and `nonstring` attributes are removed
+because they affect diagnostics rather than storage layout or runtime
+behavior. Other GNU attributes remain attached to the declaration and are
+rejected if C2FB cannot preserve their effects.
 Expression lowering sequences right-associative `=` assignments and preserves
 their stored value in returns and loop conditions, including pointer chains
 whose right-hand side calls a C function. The regression compares these forms
@@ -1093,6 +1123,12 @@ storage, even when different files use the same static variable name. The
 generated context also retains pointer-only aliases for forward tags referenced
 by selected records, so filtering out a tag's full definition from another
 header does not leave an undefined FreeBASIC type name.
+By default, the source-unit driver requests forward aliases for every C tag.
+When an existing FreeBASIC interface already supplies the required record
+types, `--no-forward-declarations` omits that wildcard request. Keep any needed
+incomplete tags with explicit `--header-option=--forward-decl=Pattern`
+arguments, and use `--type-map` plus the FreeBASIC source index when the C body
+should refer to existing FreeBASIC layouts and helper interfaces.
 When a translated body accesses a record defined by an included header, pass
 `--include-header-types` to include type declarations from all preprocessed
 source paths in the generated context. This keeps functions, objects, and
@@ -1157,16 +1193,34 @@ file below the input directory. `--jobs=N` runs up to N independent source units
 at once (1 to 32, default 1). Each unit publishes its type context and body
 candidate only after both passes succeed. If candidate publication fails, the
 prior type context is restored or the new one is removed. Reports remain in
-source order. The final summary includes the selected C-file count, failed-unit
-count, translated simple-procedure count, and unsupported or duplicate
-candidate count. These counts describe generated candidates; tree mode does not
-compile or link the resulting FreeBASIC files. When the type pass rejects an
+source order by default. Add `--progress` to report each unit's generic-header
+and body conversion start/completion on stderr with elapsed time, then report
+the completed file. The next unit is scheduled as soon as a worker finishes;
+per-unit report blocks follow completion order. Candidate paths and the final
+summary are unchanged. The final summary includes the selected C-file count,
+failed-unit count, translated simple-procedure count, and unsupported or
+duplicate candidate count. These counts describe generated candidates; tree
+mode does not compile or link the resulting FreeBASIC files.
+Add `--report-json=PATH` to write a versioned, deterministic per-source report.
+It separates successful candidate generation from files that actually contain
+translated procedures, records translated and skipped procedure counts for
+each input, and includes diagnostics for failed units. A generated candidate
+can still contain skipped functions and must be compiled and reviewed before
+it replaces C code. Failed entries also record the source-unit exit code, even
+when a subprocess did not write a diagnostic.
+Each generated unit also records `body_diagnostic_counts`, a histogram of
+diagnostic reason codes embedded in its candidate. The report totals combine
+those histograms, and the console ranks the most frequent reasons first. This
+is an actionable breakdown of conversion diagnostics; its counts do not replace
+the skipped-candidate count because duplicate candidates may have no body
+diagnostic.
+When the type pass rejects an
 external C++ thread-local object, the runner lists its name so dependent body
 rejections can be traced to the missing binding.
 
 ```sh
 python3 fb_tools/c2fb/c2fb_source_unit.py \
-  /path/to/project/src build/candidates --tree --jobs=4 \
+  /path/to/project/src build/candidates --tree --jobs=4 --progress \
   --source-pattern='rtlib/strings/str_*.c' \
   --body-option=--rename-proc-prefix=c2fbPorted_ \
   --converter=fb_tools/c2fb/build/c2fb --compiler=cc \
@@ -1201,6 +1255,17 @@ files indexed for that C source, plus `fb_source_recursive` and
 `fb_source_include_closure` to scan nested paths and follow their local quoted
 includes. These fields require `--fb-source-directory`, and keep each source
 unit's binding catalog independent in larger projects.
+Set `no_forward_declarations: true` in a unit profile, or pass
+`--no-forward-declarations` for the whole tree, to omit the default wildcard
+forward-tag aliases from the generated type context. Use explicit
+`header_options` such as `--forward-decl=TagPattern` for the incomplete tags
+the candidate still needs; `--type-map` and the indexed FreeBASIC interfaces
+can supply project-owned types instead.
+
+When source filtering omits an enum declaration from the local type context,
+references to its known enumerators are lowered to their integer values. This
+also applies to file-scope initializers, so generated storage does not refer to
+an enum name that the filtered binding omitted.
 
 Pass `--fb-source-recursive` to index nested `.bi` and `.bas` files while
 preserving their relative include paths, for source trees such as the compiler's
@@ -1313,6 +1378,14 @@ explicit `--type-map=atomic_flag=UByte` when the target ABI uses one-byte flags.
 Floating-point atomics, pointer fetch arithmetic/bitwise operations, signal
 fences, and other atomic operations remain unsupported.
 
+When a target ABI uses all-bits-zero storage for null pointers, a profile may
+enable `--assume-zero-static-aggregates`. With that explicit promise, C2FB may
+omit a file-scope aggregate initializer when every specified scalar value is
+integer zero or a null pointer constant. FreeBASIC's static storage then
+provides the same zero-initialized object. Nonzero or unresolved initializers
+remain unsupported. The Linux glibc x86-64 body profile enables this for
+glibc's `PTHREAD_MUTEX_INITIALIZER`.
+
 ```sh
 build/c2fb translate-simple-generic-c source.c source_candidates.bas cc -Iinclude -DAPP_FEATURE=1 --type-map=WidgetHandle=WidgetHandle --fb-source-directory=fb_bindings
 ```
@@ -1373,8 +1446,16 @@ FreeBASIC bindings for the per-unit overlay. Repeat
 dependencies and matching `.bas` owners. These source-index options require
 `--source-unit-context`. Pass repeat `--body-compiler-option` arguments for
 defines or include paths needed only while converting bodies; the map records
-these options. It also includes the generated context filename and whether
-source-unit mode was selected.
+these options. `--source-body-compiler-option=SOURCE_PATTERN=OPTION` applies an
+additional compiler option only to matching source paths during body
+preprocessing. Patterns may match the absolute source path or a source-relative
+suffix, and the selected options are included in that candidate's signature
+and command-map row. Header preprocessing and unrelated source units keep their
+original compiler flags. The map also includes the generated context filename
+and whether source-unit mode was selected.
+`--source-c2fb-option=SOURCE_PATTERN=OPTION` applies a C2FB body option only to
+matching source paths. It uses the same path matching rules and records the
+effective option in that candidate's signature and command-map row.
 
 Raw body modes also accept repeat `--replacement-file=Rules.rpl` options. The
 files use fbfrog's `convert c:` / `to c:` or `to fb:` pairs. C patterns are
@@ -1401,8 +1482,9 @@ to fb: FreeWidget(w)
 Use `to fb:` only when the replacement code already has the needed FreeBASIC
 types and calling behavior. The rule is an explicit override for that complete
 expression or statement, not a partial AST rewrite.
-The generic mode emits FreeBASIC aliases for C's integer, size, and long-double
-types and includes the compiler's CRT declarations. C typedefs found in the
+The generic mode emits FreeBASIC aliases for C's integer and size types and
+includes `crt/longdouble.bi` only when the generated declarations or accepted
+body candidates use C `long double`. C typedefs found in the
 preprocessed input and declarations in the optional FreeBASIC source directory
 can supply project-specific types and call signatures. Simple FreeBASIC scalar
 and pointer aliases are followed when resolving those mappings. Unknown pointers
@@ -1433,17 +1515,39 @@ literal. When designators change field order, expressions with side effects are
 rejected to preserve C evaluation behavior. Unknown or variable-length
 aggregate locals remain rejected. Assignments from one-dimensional array
 compound literals to compatible pointers use procedure-local storage, with
-inferred or constant bounds and supported positional initializers.
+inferred or constant bounds, positional initializers, and one-dimensional
+constant-index designators. Sparse elements are zero-initialized. When a later
+initializer overrides an earlier initializer for the same index, only the last
+initializer is emitted, preserving C compiler behavior for side effects.
+Record-element member designators are supported. Consecutive member
+designators for one element are merged in source order when they select
+distinct fields. Adjacent designators for the same member path retain only the
+last initializer, even if the earlier expression has side effects. Nested
+field overrides are also merged when their values contain no identifiers.
+Other repeated-field expressions, nonconsecutive member initializers, and
+multi-level array index designators remain unsupported.
 `sizeof(struct Tag)` and `sizeof(union Tag)` resolve tags from the current C
 record bindings when C2FB emits their private record layouts.
+Generic body conversion also queries the selected C compiler's predefined
+macros for target widths such as pointer and `long` size. This works when the
+body pass reuses a port-owned FreeBASIC record whose name differs from the C
+tag. If a preprocessor cannot provide a macro table, ordinary body conversion
+continues and only expressions requiring an unknown target size are skipped.
 Address-of struct compound literals also use procedure-local record storage.
 Their initializer prelude follows conditional and short-circuit evaluation, so
 an unselected branch does not initialize its literal.
 One-dimensional array compound literals in value expressions decay to typed
 element pointers backed by procedure-local arrays, with the same branch-aware
-initializer sequencing. `sizeof` supports explicit bounds and inferred bounds
-from positional or constant-index designated initializers, without translating
-or evaluating the initializer expressions.
+initializer sequencing. Indexed designators preserve initializer-list order,
+and duplicate whole-element indices retain only their final initializer.
+Consecutive member designators for one record element are merged. Repeated
+member paths retain their last initializer when adjacent. Nested field
+overrides can be merged when their values contain no identifiers. Other
+duplicate field expressions and interleaved member initializers are rejected
+when their subobjects cannot be merged while preserving initializer order.
+`sizeof` supports explicit bounds and inferred bounds from positional or
+constant-index designated initializers, without translating or evaluating the
+initializer expressions.
 Rejection diagnostics include the owning C function and the unsupported
 signature or statement so batch repair can be prioritized. For failures nested
 inside an `if`, `for`, or block, the converter also reports the failing
@@ -1469,21 +1573,35 @@ tokenizing the declarator. Large brace initializers therefore do not consume the
 bounded type-token buffer; local tables with hundreds of values can be translated
 without raising that limit for unrelated type parsing. A regression exercises
 126-element automatic and 406-element static arrays on native and GCC backends.
-Member access and `sizeof` preserve the complete array extent; runtime-bound and
-multidimensional record arrays remain unsupported. When C takes the address of a local array and passes it to a void pointer parameter, C2FB uses the array's first-element address. Other pointer-to-array contexts remain unsupported. Generic body translation uses
-the generated tail accessor for direct reads, writes, and
+Member access and `sizeof` preserve the complete array extent; runtime-bound
+record arrays remain unsupported. When C takes the address of a local array
+and passes it to a void pointer parameter, C2FB uses the array's first-element
+address. Other pointer-to-array contexts remain unsupported. For body
+expressions, `__builtin_offsetof` also accepts a one-dimensional array member
+designator with literal index `[0]`. Element zero shares the array member's
+starting address, so it lowers to `OffsetOf(record, array(0))`; other indexes
+remain unsupported. Generic body translation uses the generated tail accessor
+for direct reads, writes, and
 `__builtin_offsetof` on omitted flexible byte-array members. One-dimensional and
 multidimensional VLAs with non-const scalar or pointer elements use managed
-FreeBASIC arrays. C2FB captures each bound at the declaration point. Bounds in
-multidimensional VLAs must be side-effect-free integer expressions. Fixed-bound
+FreeBASIC arrays. C2FB captures each bound at the declaration point. Bounds use
+sequenced integer-expression lowering in declarator order, preserving supported
+side effects at the declaration site. Fixed-bound
 automatic multidimensional arrays with scalar or pointer elements flatten into
 row-major storage; chained indexes and `sizeof` for the whole array and its rows
-retain their C shape. Flat and consistently nested brace initializers preserve
-row-major element placement and zero-fill omitted elements. Mixed flat values
-and braced subarrays in one initializer list, initialized arrays above the
-65,535-element inline limit, and const-qualified multidimensional arrays remain
-unsupported. Each brace level retains the converter's bounded 512-item list
-limit. Larger uninitialized fixed local arrays use managed storage too.
+retain their C shape. Initializer lowering follows C's flattened cursor across
+brace elision: an explicit group initializes the next subaggregate at its
+boundary, and braces around a scalar initialize the next leaf element. Scalar
+and nested groups can therefore be interleaved while preserving row-major
+placement and zero-filling omitted elements. Record-array element braces retain
+their aggregate shape. Const-qualified automatic multidimensional arrays are
+supported with initialized fixed bounds and with uninitialized fixed or runtime
+bounds. The generated body keeps their storage read-only through C2FB's
+expression model. Non-const automatic arrays with fixed bounds and positional
+initializers can exceed the 65,535-element inline limit and use managed storage
+up to the 262,144-element initializer cap. Each brace level retains the
+converter's bounded 512-item list limit. Larger uninitialized fixed local
+arrays also use managed storage.
 SQLite body conversion also retains fixed one-dimensional array typedefs:
 parameters of those typedefs decay to pointers to their element type, and
 `sizeof(typedef_name)` uses the complete array extent. Variable-length and
@@ -1807,6 +1925,13 @@ private helpers with C `long` results. The helpers evaluate each operand once,
 including operands with side effects, then discard the branch hint because
 FreeBASIC has no matching probability annotation.
 
+C11 `_Alignof` and GNU `__alignof__` lower through a generated record whose
+field offset exposes the FreeBASIC type's target alignment. This requires the
+mapped type to preserve the C ABI layout. The x86-64 body translator also
+supports `__builtin_cpu_supports` for `avx`, `avx2`, `avx512f`, `avx512bw`,
+`pclmul`, and `vpclmulqdq`; its generated helper checks CPUID bits and the
+OS-enabled vector state. On other targets, that helper returns false.
+
 The C symbol catalog resolves simple typedef chains and records procedure
 return and parameter types. This makes declared integer call results usable in
 division and casts, and preserves known floating-to-integer call conversions.
@@ -1823,12 +1948,16 @@ accidental selection of BASIC intrinsics.
 
 Callback parameters, typedefs, members, and file-scope function-pointer objects
 retain their supported calling conventions. Variadic callback signatures with
-at least one fixed argument are supported under `CDecl`. Function names decay
-through `ProcPtr`, and typed indirect calls preserve argument conversions and
-results. Callback casts and destructor sentinel comparisons use explicit
-pointer conversions. Missing
-signatures, calls through variadic callbacks, and incorrect callback argument
-counts remain rejected. A known nonvariadic callback result can be invoked
+at least one fixed argument are supported under `CDecl`. Calls through
+variadic callbacks and direct variadic procedures retain conversions for fixed
+parameters and apply C's default promotions to trailing scalar arguments,
+including narrow integers to `int` and `float` to `double`. Variadic calls
+with unsupported trailing aggregate or unknown types remain rejected. Function
+names decay through `ProcPtr`, and typed indirect calls preserve argument
+conversions and results. Callback casts and destructor sentinel comparisons
+use explicit pointer conversions. Missing signatures, calls with too few
+fixed arguments, and incorrect nonvariadic argument counts remain rejected. A
+known nonvariadic callback result can be invoked
 again directly, as in `factory(value)(value + 1)`, with each call resolved from
 its own callback signature. Functions that return known callback chains also
 translate; a returned C function designator becomes its corresponding `ProcPtr`.
@@ -1884,17 +2013,21 @@ part of the candidate until its numerical behavior and performance are reviewed.
 Scalar static locals with constant initializers use procedure-local FreeBASIC
 `Static` storage; uninitialized C statics use zero-initialized static storage.
 Uninitialized fixed-size local static arrays retain that storage duration and
-zero initialization as well. Mapped local C structs with known fixed layouts
+zero initialization as well. These arrays have a separate 524,288-element
+limit, which admits common 256 KiB I/O buffers without expanding zero elements
+into generated source. Mapped local C structs with known fixed layouts
 can also use static storage without an initializer or with a recursive brace
 initializer containing C constants, including simple member designators. An
 omitted initializer is zero-filled. Fixed byte-array members accept brace or
-narrow string initializers, with omitted elements zero-filled.
+narrow string initializers, with omitted elements zero-filled. A mutable local
+static character array can infer its bound from a narrow string initializer;
+its initial bytes are set once and later writes retain C's static storage
+semantics.
 Fixed local static arrays, including const-qualified arrays, with multiple
 constant dimensions and brace initializers are flattened into `Static`
-row-major storage when each brace level uses consistent grouping; C row
-indexing retains its trailing-dimension stride. Const-qualified static tables
-remain read-only, while automatic const-qualified multidimensional arrays
-remain unsupported.
+row-major storage; C row indexing retains its trailing-dimension stride.
+Const-qualified static tables remain read-only, and record-array element
+initializers preserve their nested fields.
 Mapped local C unions can use zero initialization or initialize their first
 member with a supported constant; designated members and array members remain
 unsupported. Aggregates without a known mapped layout also remain unsupported.
@@ -1921,19 +2054,22 @@ Block-local static arrays of byte pointers with narrow string-literal
 initializers, including simple C casts such as `(u8*)" "`, keep their pointer
 table and storage lifetime; indexed reads lower to FreeBASIC array access.
 Automatic C variable-length arrays with runtime integer bounds and scalar or
-pointer elements use FreeBASIC dynamic arrays. Multidimensional VLA bounds must
-be side-effect-free integer expressions. Uninitialized,
-non-static, non-const fixed-bound automatic arrays with scalar or pointer
-elements also use dynamic storage above C2FB's 65,535-element inline-array
-limit. Fixed-bound automatic multidimensional arrays with scalar or pointer
+pointer elements use FreeBASIC dynamic arrays. Multidimensional VLA bounds are
+lowered in declarator order, preserving supported side effects at the
+declaration site. Uninitialized non-static fixed-bound automatic arrays with
+scalar or pointer elements use dynamic storage above C2FB's 65,535-element
+inline-array limit. Non-const fixed-bound automatic scalar and pointer arrays
+with positional initializers also use managed storage through 262,144 elements.
+Fixed-bound automatic multidimensional arrays with scalar or pointer
 elements flatten into row-major storage. C2FB evaluates and stores a VLA bound at the
 declaration point, so later changes to the source bound variable do not change
 `sizeof(array)`. FreeBASIC allocates dynamic arrays on the heap while C allocates
 automatic arrays on the stack; allocation pressure and failure behavior can
 differ. Dynamic bounds must be positive and fit FreeBASIC's signed array range.
-Initialized multidimensional VLAs and mixed flat values with nested brace
-groups remain unsupported. Const-qualified automatic multidimensional arrays
-also remain unsupported.
+Initialized VLAs remain unsupported, as C forbids initializers for VLA objects.
+Const-qualified automatic arrays with fixed or runtime bounds are supported;
+their mutable FreeBASIC backing storage stays read-only through C2FB's body
+expression model.
 Modifications of known const storage,
 non-ASCII or multibyte character constants, static aggregate locals outside
 the mapped struct and first-member union subsets and static pointer initializers
@@ -1944,7 +2080,7 @@ Division and scalar casts are rejected
 when their operand types are unknown, including undeclared call results and
 structure fields. Hexadecimal floating constants, by-value long-double record
 fields whose target alignment cannot be represented, unsupported
-array-bound operators and multidimensional VLA bounds with calls or side effects,
+array-bound operators and VLA bound expressions outside the supported syntax,
 structure inference beyond supported scalar/pointer fields, fixed
 one-dimensional arrays, and known nested layouts, plus implicit conversions
 through unknown types, still require manual work. Reads from
@@ -1970,6 +2106,11 @@ as FreeBASIC static arrays so their storage lifetime is preserved. Block-local
 tagged records are indexed alongside file-scope records. When a local record
 maps to an existing FreeBASIC layout, C2FB can translate a fixed static array
 of those records, including constant pointer and scalar fields.
+Static `wchar_t` arrays with `L`-prefixed string initializers are lowered to
+target code units when the mapped FreeBASIC scalar has the same width as the C
+target. UTF-8 source characters and `\u`/`\U` escapes are decoded, including
+surrogate pairs for 16-bit `wchar_t`; unsupported encodings and width mismatches
+remain explicit skips.
 File-scope body layouts can also generate private `Type` and `Union` records
 when fields are supported scalars or pointers, fixed one-dimensional arrays,
 or nested records with known size and layout. This includes a fixed array of
@@ -2312,12 +2453,159 @@ python3 fb_tools/c2fb/tests/test_c2fb.py \
   --fbc-source-directory=/path/to/fbc/src
 ```
 
-The 2026-10-19 regression run passed 11,154 C/FreeBASIC behavior comparisons
-on both the native and GCC backends. It accepted 166 candidates and rejected 36
-unsupported functions. The suite checks that generic C `va_list` declarations
-and translated bodies use the `Cva_List` parameter ABI by value. It also
-checks file-scope union generation and a fixed array of nested union records
-on both FreeBASIC backends.
+The 2026-10-31 regression run passed 11,154 C/FreeBASIC behavior comparisons
+on both the native and GCC backends. It accepted 166 candidates and rejected 34
+unsupported functions. The suite checks generic C `va_list` declarations,
+file-scope union generation, nested record layouts, array compound literals,
+and the SQLite-specific `defines`, `fp-tables`, `functions`, and
+`reconcile-functions` commands. The SFX source check compiles 31 FreeBASIC
+modules, including 24 reviewed C2FB translations, and replaces 27 present C
+peers in the Make graph. Its 67-file root C sweep
+produces 456 additional candidates with zero skips and compiles every candidate
+object on Linux x86-64. The C2FB candidate and integrated Basic SFX debug
+helpers also match the C implementation for disabled and enabled environment
+values and variadic formatting. The MIDI pause candidate and integrated Basic
+module match C for stopped, active, already-paused, and reset states. The music
+status candidate and integrated Basic module match C for null, stopped, active,
+paused, stale-voice, and mixed-voice states. The music pause and resume
+candidates and Basic modules also match C across readiness, playback-state,
+voice-state, lock, and debug-message cases. The stop candidate and Basic module
+match C for public and caller-locked stop paths, including stale voice pointers.
+The music-play candidate and Basic module match C for readiness, asset loading,
+allocation failure, loop-rate conversion, restart, and debug cases. The music
+loader candidate and Basic module match C for decoder errors, invalid frame or
+channel counts, mono conversion, memory-allocation failure, replacement,
+unload, and debug output.
+The indexed SFX loader candidate and Basic module match C for ID bounds,
+decoder errors, ownership, replacement, unload, voice selection, mono
+conversion, and debug output.
+
+The buffer candidate and reviewed Basic module match C for allocation,
+invalid-size handling, indexed sample bounds, frame-oriented access, clearing,
+shutdown, and formatted debug output.
+
+The envelope candidate and reviewed Basic module match C for default values,
+clamping, voice assignment, attack/decay/sustain/release transitions,
+zero-duration phases, invalid voice envelope IDs, and debug formatting. The C
+and Basic implementations both reject an invalid envelope ID before indexing
+the context table.
+
+The instrument candidate and reviewed Basic module match C for readiness,
+definition bounds and clamping, channel assignment, default and configured
+wave/envelope selection, reset, and debug output.
+
+The waveform candidate and reviewed Basic module match C for all five
+waveforms, phase boundaries and wrapping, cached phase steps, white and
+sample-and-hold noise, invalid inputs, and debug output. The FreeBASIC CRT
+binding now exposes the target's `RAND_MAX`, which the port uses to preserve
+the C random-noise range.
+
+The voice candidate and reviewed Basic module match C for initialization,
+locked and public allocation, playback setup, sample advancement, lock
+boundaries, type/channel stop/pause/resume, status precedence, and pool
+exhaustion. All 20 source procedures translate and compile.
+
+The oscillator candidate and reviewed Basic module match C for phase-step
+caching, reset, all waveform dispatch paths, the interpolated sine table,
+wrapped and nonfinite phase inputs, white and sample-and-hold noise, and
+frequency changes. All 13 source procedures translate and compile.
+
+The mixer candidate and target-specific Basic module match C for clamp,
+buffer clearing, channel settings, voice allocation, scalar mixing, and
+processing with both scalar and SSE2 paths enabled. C2FB translates and
+compiles all 31 mixer procedures; the FBC source
+graph selects this module on Linux x86-64 and retains the C mixer on ARM and
+Win32.
+
+The GFXLIB2 image-info candidate and Linux x86-64 Basic module match C for
+legacy and current image headers, invalid and null inputs, data pointers and
+sizes, and the 32-bit and 64-bit wrappers. C2FB translates all three source
+procedures; the source graph selects the Basic module on Linux x86-64 and keeps
+the C implementation for other targets.
+
+The current Linux x86-64 source graph provides the denominator for measuring
+how much library code has moved to FreeBASIC. C2FB-derived modules replace
+matching C units; other existing Basic modules are counted separately.
+
+| Library | Selected source units | FreeBASIC units | C2FB-derived units |
+| --- | ---: | ---: | ---: |
+| RTLIB | 517 | 31 (6.0%) | 29 (5.6%) |
+| GFXLIB2 | 82 | 12 (14.6%) | 12 (14.6%) |
+| GFXLIB3 | 52 | 1 (1.9%) | 1 (1.9%) |
+| SFXLIB | 77 | 38 (49.4%) | 31 (40.3%) |
+| **Total** | **728** | **82 (11.3%)** | **73 (10.0%)** |
+
+These are selected translation units in the Linux x86-64 Make graph, not a
+claim that every platform's library has the same coverage. The current source-
+library checks compile all 38 selected FreeBASIC SFX modules and verify their context
+layout and focused runtime behavior. The music-context prefix matches x86-64
+and i386 C layouts. The RTLIB check verifies
+that the Make graph selects the LCASE and UCASE Basic wrappers and the
+StrReverse port in place of their C peers, exercises generic, Unix, target,
+and target-architecture source precedence, tests their C ABI, and translates
+and compiles each original C source as a candidate with zero skips. Run these checks with the compiler
+source tree and keep the converter executable outside the checkout:
+
+The RTLIB check now includes Linux x86-64 C2FB ports for `ASC`, variadic
+`CHR$`, `StrReverse`, and the `BIN$`, `HEX$`, and `OCT$` numeric formatting
+families. ASC coverage includes null descriptors, invalid positions, embedded NUL bytes,
+and high-bit bytes. CHR$ coverage includes empty, mixed-byte, and 32-argument
+calls. The numeric-formatting check compares 31 representative calls across
+the C reference, generated C2FB candidates, and integrated FreeBASIC modules,
+including zero values, explicit widths, truncation, 64-bit values, and pointer
+formatting. The StrReverse check covers empty strings, embedded NUL and high-bit
+bytes, and temporary-string ownership. The candidate sweep processes 25 source
+files, translates 48 procedures, and skips none.
+
+The GFXLIB2 check verifies the Make graph selects `gfx_vsync.bas` in place of
+its C peer and the Linux x86-64 image-info, screen-info, PNG, palette
+mutation, VGA emulation, and 32-bit/64-bit palette-get, palette-get-using, and
+palette-using modules in place of their C peers, while retaining the C units
+on other targets. It checks the VSync context-prefix offsets and compares both VSync implementations
+for absent graphics state, an absent driver
+callback, and an active callback. The image-info comparison covers legacy and
+current headers, invalid and null inputs, data pointers and sizes, and the
+32-bit and 64-bit entry points. The screen-info comparison covers active and
+absent graphics state, driver strings, and all three result-width ABIs. The
+PNG comparison covers RGBA, RGB565, indexed output, indexed-to-RGB loading,
+byte-identical saves, decoded pixels and palettes, and corrupt image data.
+The palette lookup comparisons cover
+null graphics state, index wrapping, full RGB output, the compatibility
+grayscale path, and whole-palette bounds for both 32-bit and 64-bit APIs. The
+palette mutation comparison covers RGB and legacy color-index updates, mode
+restores, callbacks, dirty lines, and 32-bit/64-bit whole-palette writes. C2FB
+translates and compiles all 61 PNG procedures, all three screen-info
+procedures, all six scalar palette mutation procedures, both whole-palette
+write procedures, both VGA port procedures, and all four palette lookup
+procedures. The VGA comparison checks persistent register sequences and
+palette reads and writes through the Basic palette mutation module.
+The GFXLIB3 check verifies the generic logger's Basic replacement, translates
+and compiles its C2FB candidate, and compares both implementations' stderr
+output with the C source.
+
+```sh
+make -C fb_tools/c2fb check-freebasic-sfx \
+  FBC_SOURCE_DIR=/path/to/fbc/src \
+  FBC=/path/to/fbc/bin/fbc \
+  TARGET=/tmp/c2fb-fbc-check/c2fb
+
+make -C fb_tools/c2fb check-freebasic-rtlib \
+  FBC_SOURCE_DIR=/path/to/fbc/src \
+  FBC=/path/to/fbc/bin/fbc \
+  TARGET=/tmp/c2fb-fbc-check/c2fb
+
+make -C fb_tools/c2fb check-freebasic-gfx \
+  FBC_SOURCE_DIR=/path/to/fbc/src \
+  FBC=/path/to/fbc/bin/fbc \
+  TARGET=/tmp/c2fb-fbc-check/c2fb
+
+make -C fb_tools/c2fb check-freebasic-gfx3 \
+  FBC_SOURCE_DIR=/path/to/fbc/src \
+  FBC=/path/to/fbc/bin/fbc \
+  TARGET=/tmp/c2fb-fbc-check/c2fb
+
+rm -rf /tmp/c2fb-fbc-check
+```
 
 For a read-only comparison against an existing fbfrog test tree, run
 `audit_fbfrog.py` with its `tests` directory. C++ fixture paths, C++ header
@@ -2347,17 +2635,23 @@ semantics. When FBFrog and C2FB disagree, the C oracle identifies which output
 matches C; `--strict` does not count an FBFrog-only divergence as a C2FB value
 failure. The audit still reports that divergence. It covers
 unique, unconditional object-like integer macros, direct decimal floating
-literals, narrow string literals without embedded NUL bytes, and simple
-function-like integer expressions, exercising parameters with values from 1
-through 3. Floating values are compared by their `Single` or `Double` bit
-patterns, and strings by their byte sequences. It follows explicit identifier
+literals, narrow and wide string literals including embedded NUL bytes, and
+simple function-like integer expressions with up to four parameters, testing
+each parameter with values from 1 through 3. Floating values are compared by
+their `Single` or `Double` bit patterns. Strings are compared by complete byte
+or code-unit sequences; `sizeof` on the C literal supplies the length so bytes
+after an embedded NUL are checked too. Wide-string probes run only when C and
+FreeBASIC use the same `wchar_t` width. The audit follows explicit identifier
 renames and `-clong32`, and checks target-filter
 profiles with matching FreeBASIC conditional defines. Version-selector
 matrices supported by the simple `-declareversions` / `-selectversion` parser
 also compare per-version integer values and empty-macro presence. More complex
 script matrices and options that replace or remove macro bodies remain outside
-this check, as do other function-like expressions, hexadecimal floating
-literals, wide strings, and strings containing embedded NUL bytes.
+this check, as do other function-like expressions and hexadecimal floating
+literals.
+The local FBFrog `lex` fixture marks direct hexadecimal-float macros as TODO;
+C2FB's own `generic-header` regression still compares direct hexadecimal
+single and double literals against C.
 In the `declarations` scope, `--compare-record-layouts` also compares named
 record and typedef sizes plus addressable field offsets against the C compiler
 for direct and profile-generated bindings. It reports FBFrog-versus-C and
@@ -2367,10 +2661,16 @@ listed as skipped; skip counts are grouped by probe stage and C2FB examples
 are shown separately. C2FB layout skips are also split by whether the paired
 FBFrog baseline compiles and whether its target-profile layout probe succeeds.
 `--strict` treats those skips as incomplete evidence.
+Use `--fail-on-c2fb-layout-mismatch` to fail only when a measured C2FB record
+layout differs from C; unavailable probes remain reported skips.
 The measurements use the supplied compiler targets; simulated OS defines on a
 host compiler do not establish a foreign ABI.
 If a C wrapper fails because of unrelated declarations in the header, the audit
 uses Clang's record-layout dump when its target matches the selected C compiler.
+For integer macro values, a failed C probe is split into bounded smaller batches
+so one invalid FBFrog-only expression does not hide values from neighboring
+macros. Stateful `push_macro`/`pop_macro` fixtures remain unsplit because their
+source context determines the active definition.
 Explicit `--array-size` overrides intentionally change flexible-array storage,
 so the audit still checks their member offsets but excludes the affected
 record's `SizeOf` value from C ABI comparison.
@@ -2384,11 +2684,30 @@ separates missing names from FBC-compilable baselines and from baselines that
 FBC rejects, so invalid fbfrog output is not mistaken for a usable parity gap.
 With `--compile-bindings`, `--strict` treats missing names on a non-compiling
 FBFrog baseline as unverified; gaps against compiling baselines remain failures.
+When `--fbc` points to a compiler inside an FBC source checkout, the audit finds
+that checkout's `inc` directory automatically. Use repeatable
+`--fbc-include-directory DIR` options when the compiler's headers live elsewhere.
 In the `declarations` scope, add `--compile-body-candidates` to compile each
 generated C2FB body candidate together with its binding. This checks that the
 header and body outputs compose; C++ bodies remain outside this check.
-Pass `--report-all-compile-failures` to list C2FB outputs that also fail when
-their paired fbfrog baseline is not compilable.
+Pass `--report-all-compile-failures` to list failed FBFrog baselines as well as
+every failed C2FB output. This makes it possible to separate converter
+regressions on compilable baselines from syntax or language gaps already
+present in the FBFrog fixture output.
+
+Run `make check-fbfrog-parity` for strict declaration/body and macro/value
+checks, plus a record-layout pass that fails on measured C2FB-versus-C
+mismatches. Unavailable layout probes remain reported as skips, since those
+often correspond to fixtures that FBC cannot compile. The target requires an
+external FBFrog test directory and keeps generated bindings and probes in
+temporary directories:
+
+```sh
+make -C fb_tools/c2fb check-fbfrog-parity \
+  FBFROG_TESTS=/path/to/fbfrog/tests \
+  FBC=/path/to/fbc/bin/fbc \
+  TARGET=/tmp/c2fb-parity/c2fb
+```
 
 ```sh
 python3 fb_tools/c2fb/audit_fbfrog.py \
@@ -2429,6 +2748,40 @@ earlier full body/layout sweep checked 1,386 layout values across 570 probes
 with no C2FB/C mismatches; its single FBFrog/C layout difference was reported
 separately. These counts are evidence for that fixture tree and compiler
 profile, not a claim that every C declaration or ABI is supported.
+
+A fresh strict audit on 2026-10-30 against the same 438-fixture tree matched all
+774 macro names. It evaluated 437 integer macro values and checked 393 values
+against C across 90 fixture/profile probes; C2FB had no C-oracle mismatch. Five
+FBFrog/C2FB differences were confirmed by C as FBFrog divergences. The
+declaration audit again matched 2,018/2,029 names, compiled 1,659/1,682 C2FB
+headers and 15/17 binding-plus-body candidates, and found zero missing names or
+compile failures against FBC-compilable FBFrog baselines. The 11 remaining
+unmatched names are in baselines FBC rejects.
+
+A full declaration/body/layout rerun on 2026-10-31 used a compiler rebuilt from
+the current FBC source tree. It compiled 1,659/1,682 C2FB headers and 15/17
+binding-plus-body candidates, with zero C2FB compile failures on compilable
+FBFrog baselines. It compared 1,380 record-layout values across 568 probes and
+found no C2FB/C mismatch; the single FBFrog/C divergence remains reported
+separately. The declaration count stayed at 2,018/2,029, with all 11 absent
+names belonging to FBC-rejected FBFrog baselines. `--report-all-compile-failures`
+now lists those baseline failures as well as C2FB failures for easier triage.
+
+A focused `lex/lex.h` value audit compared 57 floating, narrow-string, and
+wide-string macro values against both FBFrog and C, including embedded-NUL
+strings such as `D1`, `D4`, and `H7`, plus the wide literal `B2`. It found no
+FBFrog/C2FB or C2FB/C differences. The separate integer-value probe for that
+fixture remains unavailable because GCC rejects FBFrog's FreeBASIC-specific
+`i8` literal suffixes.
+
+The full strict macro audit with those checks enabled again matched all 774
+macro names and evaluated 461 integer values. It checked 443 integer values
+against C across 95 fixture/profile probes, plus 71 floating and string values
+across 6 probes, with no C2FB/C mismatch. The five remaining FBFrog/C2FB value
+differences were confirmed as FBFrog divergences by C; 18 individual C integer
+expressions remain unprobeable, including FreeBASIC-only literal suffixes and
+brace initializers.
+
 FBC now accepts the isolated `extern struct T1 x1` case produced by
 `-addforwarddecl T1`; the full local FBFrog fixture still fails on its separate
 `extern struct T2 x2` declaration. A focused paired audit of the isolated T1
@@ -2490,6 +2843,47 @@ behavior comparisons on native and GCC backends. It accepted 166 candidates
 and rejected 36 intentionally unsupported functions; the mapped-record size
 regression above runs in both backends as part of this suite.
 
+## Automatic multidimensional array initializers (2026-10-31)
+
+Automatic fixed-bound `const` multidimensional arrays can now be initialized
+and read in translated bodies. Initializer flattening now tracks the C cursor
+through nested arrays, so scalar prefixes, braces around scalar leaves, and
+later braced subarrays select the same elements as C. Record-array element
+groups remain intact for field initialization. The core regression suite
+passed all 11,154 native and GCC behavior comparisons; the rejection fixture
+lists 34 unsupported functions instead of 36.
+
+## Const-qualified automatic VLAs (2026-11-01)
+
+C permits uninitialized automatic `const` arrays with fixed or runtime bounds.
+C2FB now lowers these arrays while carrying their read-only property through
+the body expression model; generated FreeBASIC backing storage stays mutable
+so runtime bounds can use `ReDim`. Regressions compare C and FreeBASIC for
+fixed matrices and one- and two-dimensional runtime extents, and confirm that
+a write through a const VLA still rejects the whole function. The full C2FB
+suite passed 11,163 C/FreeBASIC behavior comparisons on both native and GCC
+backends, accepted 167 candidates, and rejected 32 unsupported functions.
+
+## Side-effecting multidimensional VLA bounds (2026-11-01)
+
+Multidimensional VLA bounds now use the sequenced-expression path at the
+declaration site, so supported updates are evaluated once and their captured
+values determine the complete array extent. Regressions cover a postfix update
+in one dimension and independent updates in two dimensions; 50 inputs for each
+case matched C on both FreeBASIC backends. The full C2FB suite then passed
+11,213 behavior comparisons per backend, accepted 169 candidates, and rejected
+31 unsupported functions.
+
+## Large automatic array initializers (2026-11-01)
+
+Fixed-bound non-const automatic scalar and pointer arrays above the inline
+storage limit now use managed arrays when their positional initializer has at
+most 262,144 elements. `ReDim` zero-fills omitted elements, and C2FB emits only
+the explicit initializer assignments at the C declaration site. Regressions
+compare sparse 65,536-element vectors and matrices against C on native and GCC
+backends. The complete C2FB suite passed 11,215 behavior comparisons per
+backend, accepted 171 candidates, and reported 30 unsupported functions.
+
 ## SQLite B-tree record sizes (2026-10-21)
 
 SQLite body lowering treats `BtCursor` and `BtLock` sizes as known because the
@@ -2545,5 +2939,35 @@ The existing five-unit catalog-growth regression passes with 6,600 fields per
 unit. Targeted C/FreeBASIC checks also pass for typedef-backed nested fields and
 keyword-field collisions. The catalog-growth run took 6:01 on a host with a
 load average near 150, so this run does not establish a comparative speedup.
+
+## Large C enum indexing (2026-10-30)
+
+Generic enum members use an exact-name index, and body reindexing retries only
+values that may become resolvable after typedef or object-extent indexing. A
+single enum list can contain up to the generic header output-name limit; the
+regression generates, compiles, and runs a 2,048-member enum.
+
+On the local Linux x86-64 FBC GFX3/Vulkan source, the type-only header pass fell
+from 287.7 to 225.8 seconds, and the body pass fell from 455.5 to 322.8 seconds.
+The complete source-unit pass fell from 743.2 to 548.6 seconds. The type context
+was byte-identical; body output folded known enum-dependent array sizes to
+numeric constants and compiled with FBC. These timings are a local benchmark,
+not a performance guarantee for other targets or headers.
+
+## FBC library integration coverage
+
+Generated candidates are not counted as converted library code. To measure the
+active FBC Make source graph, including only Basic modules selected in place of
+their C peers, run:
+
+```sh
+make -C fb_tools/c2fb report-library-coverage \
+  FBC_SOURCE_DIR=/path/to/fbc/src
+```
+
+The report separates C2FB-marked Basic modules from other Basic modules and
+remaining C units for RTLIB, GFXLIB2, GFXLIB3, and SFXLIB. Pass
+`--format=json` to `report_fbc_library_coverage.py` for machine-readable counts,
+or add `--make-arg NAME=VALUE` when measuring another Make-selected target.
 
 <!-- end of README.md -->

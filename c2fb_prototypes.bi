@@ -263,8 +263,23 @@ Private Function FreeBasicProcedureDefinition( _
 ) As String
     Dim ending As String = "End Function"
     If procedureBinding.isSub <> 0 Then ending = "End Sub"
+    Dim definitionBody As String = bodyText
+    If procedureBinding.cName = "main" AndAlso _
+       procedureBinding.returnType = "c2fb_c_int" AndAlso _
+       procedureBinding.isSub = 0 Then
+        Dim lastLineStart As Long = InStrRev(definitionBody, Chr(10)) + 1
+        Dim finalLine As String = Trim(Mid(definitionBody, lastLineStart))
+        Dim hasTrailingReturn As Long = CInt(Left(finalLine, 6) = "Return")
+        If hasTrailingReturn <> 0 AndAlso Len(finalLine) > 6 AndAlso _
+           Mid(finalLine, 7, 1) <> " " Then hasTrailingReturn = 0
+        If hasTrailingReturn = 0 Then
+            ' C main returns zero when it reaches its closing brace.
+            If definitionBody <> "" Then definitionBody &= Chr(10)
+            definitionBody &= "    Return 0"
+        End If
+    End If
     Return FreeBasicProcedureHead(procedureBinding, 0) & Chr(10) & _
-        bodyText & Chr(10) & ending
+        definitionBody & Chr(10) & ending
 End Function
 
 Private Sub EmitProcedureBinding( _

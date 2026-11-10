@@ -351,6 +351,17 @@ int c2fbLargeLocalMatrix(int value){
          matrix[0][0] + matrix[1][32767];
 }
 
+int c2fbLargeInitializedVector(void){
+  int items[65536] = {1};
+  return items[0] * 100 + items[1] * 10 + items[65534];
+}
+
+int c2fbLargeInitializedMatrix(void){
+  int items[2][32768] = {1};
+  return items[0][0] * 100 + items[0][1] * 10 +
+         items[1][0] + items[1][32767];
+}
+
 int c2fbVlaSizeOnce(int count){
   int items[count];
   for(int i = 0; i < count; i++) items[i] = i + 1;
@@ -364,6 +375,19 @@ int c2fbVlaPostfixBound(int count){
   int items[count++];
   for(int i = 0; i < count - 1; i++) items[i] = i + 1;
   return (int)(sizeof(items) / sizeof(items[0])) * 100 + count + items[count - 2];
+}
+
+int c2fbVlaMatrixPostfixBound(int rows, int columns){
+  int items[rows++][columns];
+  return (int)(sizeof(items) / sizeof(items[0])) * 100 +
+         (int)(sizeof(items[0]) / sizeof(items[0][0])) * 10 + rows;
+}
+
+int c2fbVlaMatrixIndependentSideEffects(int rows, int columns){
+  int items[rows++][columns++];
+  return rows * 1000 + columns * 100 +
+         (int)(sizeof(items) / sizeof(items[0])) * 10 +
+         (int)(sizeof(items[0]) / sizeof(items[0][0]));
 }
 
 int c2fbVlaLoop(int count){
@@ -633,6 +657,12 @@ int c2fbConditionalEvaluation(int a, int b, int c){
 
 int c2fbLogicalEvaluation(int a, int b){
   return (a && b / a) + (a || b / (a + 1));
+}
+
+int c2fbChainedLogicalOrSideEffect(int a, int b){
+  int calls = 0;
+  int result = a || b || ++calls;
+  return calls * 3 + result;
 }
 
 int c2fbPointerNegation(const int *a, int i){

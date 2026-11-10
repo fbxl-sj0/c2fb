@@ -10,7 +10,7 @@
     Responsibilities:
 
         - Validate bounded integer and floating constants, including exact
-          decimal C long-double literals.
+          decimal and hexadecimal C floating constants.
         - Decode C character and string escapes.
         - Emit string storage with static lifetime and a trailing NUL byte.
 
@@ -19,12 +19,76 @@
         - Operator parsing, C preprocessor evaluation, or runtime allocations.
 '/
 
+Private Function ReadSimpleHexFloatingValue( _
+    ByRef parser As SimpleExpressionParser, ByRef value As SimpleExpressionValue _
+) As Long
+    Dim position As Long = parser.position
+    Dim start As Long = position
+    If LCase(Mid(parser.sourceText, position, 2)) <> "0x" Then Return 0
+    position += 2
+
+    Dim digitCount As Long = 0
+    While position <= Len(parser.sourceText) AndAlso _
+          IsHexDigit(Asc(parser.sourceText, position)) <> 0
+        position += 1
+        digitCount += 1
+    Wend
+    If Mid(parser.sourceText, position, 1) = "." Then
+        position += 1
+        While position <= Len(parser.sourceText) AndAlso _
+              IsHexDigit(Asc(parser.sourceText, position)) <> 0
+            position += 1
+            digitCount += 1
+        Wend
+    End If
+    If digitCount = 0 OrElse LCase(Mid(parser.sourceText, position, 1)) <> "p" Then _
+        Return 0
+    position += 1
+    If Mid(parser.sourceText, position, 1) = "+" OrElse _
+       Mid(parser.sourceText, position, 1) = "-" Then position += 1
+    Dim exponentStart As Long = position
+    While position <= Len(parser.sourceText) AndAlso _
+          Asc(parser.sourceText, position) >= Asc("0") AndAlso _
+          Asc(parser.sourceText, position) <= Asc("9")
+        position += 1
+    Wend
+    If position = exponentStart Then Return 0
+
+    Dim literal As String = Mid(parser.sourceText, start, position - start)
+    value.typeName = "Double"
+    Dim suffix As String = LCase(Mid(parser.sourceText, position, 1))
+    If suffix = "l" Then
+        value.typeName = "CLongDouble"
+        position += 1
+    ElseIf suffix = "f" Then
+        value.typeName = "Single"
+        position += 1
+    End If
+    If position <= Len(parser.sourceText) AndAlso _
+       IsIdentifierPart(Asc(parser.sourceText, position)) <> 0 Then Return 0
+
+    Dim longDoubleValue As String = _
+        "CLongDoubleFromStringValue(StrPtr(!""" & literal & """))"
+    Select Case value.typeName
+    Case "CLongDouble"
+        value.text = longDoubleValue
+    Case "Single"
+        value.text = "CSng(" & longDoubleValue & ")"
+    Case Else
+        value.text = "CDbl(" & longDoubleValue & ")"
+    End Select
+    value.isLValue = 0
+    parser.position = position
+    Return -1
+End Function
+
 Private Function ReadSimpleFloatingValue( _
     ByRef parser As SimpleExpressionParser, ByRef value As SimpleExpressionValue _
 ) As Long
     Dim position As Long = parser.position
     Dim start As Long = position
-    If LCase(Mid(parser.sourceText, position, 2)) = "0x" Then Return 0
+    If LCase(Mid(parser.sourceText, position, 2)) = "0x" Then _
+        Return ReadSimpleHexFloatingValue(parser, value)
     Dim digitCount As Long = 0
     While position <= Len(parser.sourceText) AndAlso _
           Asc(parser.sourceText, position) >= Asc("0") AndAlso Asc(parser.sourceText, position) <= Asc("9")
@@ -94,6 +158,8 @@ Private Function ReadSimpleStringEscape( _
     Dim c As Long = Asc(parser.sourceText, parser.position)
     parser.position += 1
     Select Case c
+    ' GCC and Clang accept \e as the ASCII escape character.
+    Case Asc("e"): byteValue = 27
     Case Asc("a"): byteValue = 7
     Case Asc("b"): byteValue = 8
     Case Asc("t"): byteValue = 9
@@ -170,6 +236,66 @@ Private Function ReadSimpleStringValue( _
     value.typeName = "Const ZString Ptr"
     value.isLValue = 0
     value.arrayCount = byteCount + 1
+    Return -1
+End Function
+
+Private Function ReadSimpleWideStringValue( _
+    ByRef parser As SimpleExpressionParser, ByRef value As SimpleExpressionValue _
+) As Long
+    Dim startPosition As Long = parser.position
+    Dim endPosition As Long = startPosition
+    Do
+        If Mid(parser.sourceText, endPosition, 1) <> "L" OrElse _
+           Mid(parser.sourceText, endPosition + 1, 1) <> Chr(34) Then Return 0
+        endPosition += 2
+        Dim hasClosingQuote As Long = 0
+        While endPosition <= Len(parser.sourceText)
+            Dim currentByte As Long = Asc(parser.sourceText, endPosition)
+            If currentByte = Asc(Chr(34)) Then
+                endPosition += 1
+                hasClosingQuote = -1
+                Exit While
+            ElseIf currentByte = Asc(Chr(92)) Then
+                endPosition += 2
+            Else
+                endPosition += 1
+            End If
+        Wend
+        If hasClosingQuote = 0 Then Return 0
+        SkipCSpaces(parser.sourceText, endPosition)
+        If Mid(parser.sourceText, endPosition, 1) <> "L" OrElse _
+           Mid(parser.sourceText, endPosition + 1, 1) <> Chr(34) Then Exit Do
+    Loop
+
+    Dim targetType As String = parser.targetType
+    If targetType = "" Then
+        Dim typeTokens(0 To 0) As String
+        typeTokens(0) = "wchar_t"
+        Dim resolvedType As C2fbResolvedTypeModel
+        ResolveC2fbTypeModel( _
+            parser.translation[0], parser.catalog[0], typeTokens(), _
+            0, 0, resolvedType)
+        If resolvedType.status <> C2FB_TYPE_RESOLUTION_RESOLVED OrElse _
+           resolvedType.freeBasicType = "" Then Return 0
+        targetType = resolvedType.freeBasicType & " Ptr"
+    End If
+
+    Dim pointerValue As String
+    If TranslateGenericWideStringLiteralPointer( _
+        parser.translation[0], _
+        Mid(parser.sourceText, startPosition, endPosition - startPosition), _
+        targetType, pointerValue) = 0 Then Return 0
+    parser.position = endPosition
+    value.text = pointerValue
+    value.typeName = targetType
+    value.layoutType = targetType
+    value.storageType = targetType
+    value.pointerCount = SimpleTypePointerDepth(targetType)
+    value.isLValue = 0
+    value.isAddressAccessor = 0
+    value.isWholeCall = 0
+    value.isFunctionDesignator = 0
+    value.lValueText = ""
     Return -1
 End Function
 
@@ -316,6 +442,8 @@ Private Function DecodeCCharacterConstant( _
         currentByte = Asc(sourceText, position)
         position += 1
         Select Case currentByte
+        ' GCC and Clang use \e for the ESC control character.
+        Case Asc("e"): currentByte = 27
         Case Asc("a"): currentByte = 7
         Case Asc("b"): currentByte = 8
         Case Asc("t"): currentByte = 9

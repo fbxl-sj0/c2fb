@@ -52,6 +52,82 @@ Private Function GenericHeaderSafeCommentLine(ByVal inputText As String) As Stri
     Return safeText
 End Function
 
+Private Function C2fbTextUsesLongDoubleType( _
+    ByVal sourceText As String _
+) As Long
+    If InStr(LCase(sourceText), "long") = 0 Then Return 0
+    Dim tokens() As String
+    Dim tokenCount As Long
+    TokenizeCDeclaration(sourceText, tokens(), tokenCount)
+    If tokenCount < 2 Then Return 0
+    For tokenIndex As Long = 0 To tokenCount - 2
+        If LCase(tokens(tokenIndex)) = "long" AndAlso _
+           LCase(tokens(tokenIndex + 1)) = "double" Then Return -1
+    Next
+    Return 0
+End Function
+
+Private Function C2fbTextUsesHexFloatingLiteral( _
+    ByVal sourceText As String _
+) As Long
+    Dim tokens() As String
+    Dim tokenCount As Long
+    TokenizeCDeclaration(sourceText, tokens(), tokenCount)
+    If tokenCount = 0 Then Return 0
+    For tokenIndex As Long = 0 To tokenCount - 1
+        Dim tokenText As String = LCase(tokens(tokenIndex))
+        If Left(tokenText, 2) = "0x" AndAlso InStr(tokenText, "p") <> 0 Then _
+            Return -1
+    Next
+    Return 0
+End Function
+
+Private Function GenericHeaderUsesCLongDouble( _
+    ByRef translation As C2fbTranslationContext _
+) As Long
+    For overrideIndex As Long = 0 To _
+        translation.genericC.policy.typeOverrideCount - 1
+        If InStr(LCase(translation.genericC.policy.typeOverrides( _
+                          overrideIndex).freeBasicType), "clongdouble") <> 0 Then _
+            Return -1
+    Next
+
+    For declarationIndex As Long = 0 To _
+        translation.sourceUnit.declarationCount - 1
+        With translation.sourceUnit.declarations(declarationIndex)
+            If .removeFromGenericHeader = 0 AndAlso _
+               GenericSourceIncludedInPolicy( _
+                   translation.genericC.policy, _
+                   .sourceSpan.startLocation.path) <> 0 Then
+                If C2fbTextUsesLongDoubleType(.text) <> 0 Then Return -1
+                If C2fbTextUsesHexFloatingLiteral(.text) <> 0 Then Return -1
+                If .entryKind = C2FB_DECLARATION_RECORD Then
+                    For fieldIndex As Long = 0 To .recordFieldCount - 1
+                        If C2fbTextUsesLongDoubleType( _
+                               .recordFields(fieldIndex).text) <> 0 Then Return -1
+                    Next
+                End If
+            End If
+        End With
+    Next
+
+    For macroIndex As Long = 0 To _
+        translation.genericC.header.headerMacroCount - 1
+        With translation.genericC.header.headerMacros(macroIndex)
+            If .active = 0 OrElse .privateName <> 0 OrElse _
+               GenericDefineExcludedInPolicy( _
+                   translation.genericC.policy, .definition.sourceName) <> 0 OrElse _
+               GenericSourceIncludedInPolicy( _
+                   translation.genericC.policy, _
+                   .definition.sourceLocation.path) = 0 Then Continue For
+            If C2fbTextUsesLongDoubleType(.definition.rawValue) <> 0 OrElse _
+               C2fbTextUsesLongDoubleType(.sourceRawValue) <> 0 OrElse _
+               C2fbTextUsesLongDoubleType(.resolvedValue) <> 0 Then Return -1
+        End With
+    Next
+    Return 0
+End Function
+
 Private Function AddGenericHeaderTitleTextLines( _
     ByRef fileComment As C2fbGeneratedFileCommentModel, _
     ByVal inputText As String, ByVal linePrefix As String _
@@ -468,6 +544,20 @@ Private Function GenericHeaderNeedsBuiltinJmpBufInclude( _
     Return CInt(mentionsJmpBuf <> 0 AndAlso declaresJmpBuf = 0) * -1
 End Function
 
+Private Sub ReportGenericHeaderStageTiming( _
+    ByVal verbosityLevel As Long, ByVal stageName As String, _
+    ByRef stageStartedAt As Double _
+)
+    Dim currentTime As Double = Timer
+    Dim elapsedSeconds As Double = currentTime - stageStartedAt
+    If elapsedSeconds < 0 Then elapsedSeconds += 86400
+    WriteC2fbVerboseConsole( _
+        verbosityLevel, 2, _
+        "generic-header stage timing: " & stageName & " completed in " & _
+        Trim(Str(elapsedSeconds)) & " seconds")
+    stageStartedAt = currentTime
+End Sub
+
 Private Sub ConvertGenericHeaderFile( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -475,13 +565,21 @@ Private Sub ConvertGenericHeaderFile( _
     ByVal macroInputPath As String, ByVal macroExpansionPath As String, _
     ByVal outputPath As String _
 )
+    Dim stageStartedAt As Double = Timer
     translation.genericC.header.rootSourcePath = sourcePath
+    translation.genericC.header.usesCLongDouble = 0
     translation.sourceUnit.diagnosticState.currentSourceLocation.path = sourcePath
     translation.sourceUnit.diagnosticState.currentSourceLocation.line = 0
     If CollectGenericHeaderMacroOriginsInContext( _
         translation, inputPath) = 0 Then Return
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "macro-origin collection", stageStartedAt)
     If CollectGenericHeaderPreservedIncludes( _
         translation, inputPath, sourcePath) = 0 Then Return
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "include collection", stageStartedAt)
     Dim declarationScan As C2fbDeclarationScanRequestModel
     ConfigureC2fbTranslationUnitScanRequest( _
         declarationScan, inputPath, sourcePath)
@@ -492,6 +590,9 @@ Private Sub ConvertGenericHeaderFile( _
         C2FB_LIBRARY_PRAGMAS_COLLECT
     If CollectC2fbDeclarationsInSourceUnit( _
         translation.sourceUnit, declarationScan) = 0 Then Return
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "declaration scan", stageStartedAt)
     For pragmaIndex As Long = 0 To _
         translation.sourceUnit.libraryPragmaCount - 1
         With translation.sourceUnit.libraryPragmas(pragmaIndex)
@@ -503,6 +604,9 @@ Private Sub ConvertGenericHeaderFile( _
     Next
     If CollectGenericHeaderMacrosInContext( _
         translation, macroInputPath) = 0 Then Return
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "macro collection", stageStartedAt)
     WriteC2fbVerboseConsole( _
         translation.genericC.header.verbosityLevel, 2, _
         "collected " & Trim(Str(translation.sourceUnit.declarationCount)) & _
@@ -517,6 +621,9 @@ Private Sub ConvertGenericHeaderFile( _
     If ApplyGenericMacroExpansionOverridesInContext( _
         translation, macroExpansionPath) = 0 Then _
         ReportError("cannot apply selected C macro expansion results")
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "occurrence and alias preparation", stageStartedAt)
     For macroIndex As Long = 0 To _
         translation.genericC.header.headerMacroCount - 1
         With translation.genericC.header.headerMacros(macroIndex)
@@ -528,12 +635,20 @@ Private Sub ConvertGenericHeaderFile( _
             End If
         End With
     Next
+    translation.genericC.header.usesCLongDouble = _
+        GenericHeaderUsesCLongDouble(translation)
+    Dim longDoublePreambleEmitted As Long = _
+        translation.genericC.header.usesCLongDouble
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "macro visibility filtering", stageStartedAt)
     ReDim translation.genericC.header.headerTypeAliases(0 To 63)
     translation.genericC.header.headerTypeAliasCount = 0
     ResetC2fbStringIndexMap(translation.genericC.header.typeAliasIndex)
     ResetC2fbStringIndexMap(translation.genericC.header.freeBasicTypeAliasIndex)
     ReDim translation.genericC.header.enumMembers(0 To 255)
     translation.genericC.header.enumMemberCount = 0
+    ResetC2fbStringIndexMap(translation.genericC.header.enumMemberIndex)
     ResetGenericHeaderSymbolsInContext(translation)
     ResetCBodyCallbackTypesInContext(translation)
 
@@ -570,10 +685,13 @@ Private Sub ConvertGenericHeaderFile( _
     If AddC2fbGeneratedFileIncludeOnce( _
         filePreamble, "crt/stddef.bi") = 0 OrElse _
        AddC2fbGeneratedFileIncludeOnce( _
-        filePreamble, "crt/long.bi") = 0 OrElse _
-       AddC2fbGeneratedFileIncludeOnce( _
-        filePreamble, "crt/longdouble.bi") = 0 Then _
+        filePreamble, "crt/long.bi") = 0 Then _
         ReportError("generic header preamble exceeds its configured limit")
+    If translation.genericC.header.usesCLongDouble <> 0 Then
+        If AddC2fbGeneratedFileIncludeOnce( _
+            filePreamble, "crt/longdouble.bi") = 0 Then _
+            ReportError("generic header preamble exceeds its configured limit")
+    End If
     If GenericHeaderNeedsBuiltinJmpBufInclude(translation) <> 0 Then
         If AddC2fbGeneratedFileIncludeOnce( _
             filePreamble, "crt/setjmp.bi") = 0 Then _
@@ -728,51 +846,97 @@ Private Sub ConvertGenericHeaderFile( _
         C2FB_GENERIC_HEADER_PASS_INDEX_TYPEDEFS, _
         names(), nameCount, outputNames(), outputNameCount, _
         typeNames(), typeNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "record and typedef preparation", stageStartedAt)
     PrepareGenericHeaderTypeDependencies(translation)
     ValidateGenericHeaderRecordLayouts( _
         translation, catalog, outputNames(), outputNameCount)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "record dependency and layout analysis", stageStartedAt)
     If ExpandGenericHeaderRecordTrailingDeclarators(translation) = 0 Then Return
     PrepareGenericHeaderForwardDeclarations( _
         translation, typeNames(), typeNameCount, _
         outputNames(), outputNameCount, -1)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "trailing declarator and forward preparation", stageStartedAt)
     WriteGenericHeaderRecordAliases(translation, fileOutput)
     WriteGenericHeaderForwardDeclarations(translation, fileOutput)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "record alias and forward emission", stageStartedAt)
     EmitCollectedGenericHeaderDeclarations( _
         translation, catalog, fileOutput, _
         C2FB_GENERIC_HEADER_PASS_EMIT_TYPEDEFS, _
         names(), nameCount, outputNames(), outputNameCount, _
         typeNames(), typeNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "typedef emission before records", stageStartedAt)
     ' The enum writer builds emitted names in declaration order; clear the
     ' temporary all-source index, then restore filtered enum values afterward.
     ReDim translation.genericC.header.enumMembers(0 To 255)
     translation.genericC.header.enumMemberCount = 0
+    ResetC2fbStringIndexMap(translation.genericC.header.enumMemberIndex)
     WriteGenericHeaderEnumConstants( _
         translation, catalog, fileOutput, outputNames(), outputNameCount, _
         conversionSummary)
     ' Enum values from filtered headers still size and initialize selected C objects.
-    IndexGenericBodyEnumConstants(translation, 0)
+    ' Rebuild the index because the header writer replaced it with emitted names.
+    IndexGenericBodyEnumConstants(translation, 0, -1, 0, 2)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "enum constant emission", stageStartedAt)
     WriteGenericHeaderRecords(translation, fileOutput, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "record emission", stageStartedAt)
     EmitCollectedGenericHeaderDeclarations( _
         translation, catalog, fileOutput, _
         C2FB_GENERIC_HEADER_PASS_EMIT_TYPEDEFS_AFTER_RECORDS, _
         names(), nameCount, outputNames(), outputNameCount, _
         typeNames(), typeNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "typedef emission after records", stageStartedAt)
     EmitCollectedGenericHeaderDeclarations( _
         translation, catalog, fileOutput, _
         C2FB_GENERIC_HEADER_PASS_EMIT_DECLARATIONS, _
         names(), nameCount, outputNames(), outputNameCount, _
         typeNames(), typeNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "declaration emission", stageStartedAt)
     WriteGenericHeaderTransientMacros( _
         translation, fileOutput, outputNames(), outputNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "transient macro emission", stageStartedAt)
     ' -dM does not retain the defining file or line for each active macro.
     translation.sourceUnit.diagnosticState.currentSourceLocation.path = sourcePath
     translation.sourceUnit.diagnosticState.currentSourceLocation.line = 0
     WriteGenericHeaderMacros( _
         translation, catalog, fileOutput, _
         outputNames(), outputNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "macro emission", stageStartedAt)
     WriteGenericHeaderInlineFunctionMacros( _
         translation, catalog, sourcePath, inputPath, fileOutput, _
         names(), nameCount, outputNames(), outputNameCount, conversionSummary)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "inline function macro emission", stageStartedAt)
+    ' A hex-float macro can discover this helper after the preamble was written.
+    ' The generated macro is expanded only after this included header finishes.
+    If longDoublePreambleEmitted = 0 AndAlso _
+       translation.genericC.header.usesCLongDouble <> 0 Then
+        WriteC2fbGeneratedFileLine( _
+            fileOutput, "#include once " & Chr(34) & "crt/longdouble.bi" & Chr(34))
+        WriteC2fbGeneratedFileLine(fileOutput, "")
+    End If
     WriteGenericHeaderIntegerCastHelpers(translation, fileOutput)
     WriteGenericHeaderOperatorHelpers(translation, fileOutput)
     ReportUnusedGenericArraySizeOverridesInPolicy( _
@@ -801,6 +965,9 @@ Private Sub ConvertGenericHeaderFile( _
         translation.genericC.policy, fileOutput)
     WriteGenericSymbolRenameReportInPolicy(translation.genericC.policy, fileOutput)
     WriteGenericTypedefExpansionReportInPolicy(translation.genericC.policy, fileOutput)
+    ReportGenericHeaderStageTiming( _
+        translation.genericC.header.verbosityLevel, _
+        "helper and report emission", stageStartedAt)
     If translation.body.generatedStaticDeclarations <> "" Then
         ' File-scope compound literals keep private static byte storage for
         ' module-static pointer initializers emitted earlier in this include.

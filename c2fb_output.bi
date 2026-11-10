@@ -56,6 +56,7 @@ End Type
 Private Type C2fbTypeAliasBindingModel
     freeBasicName As String
     targetType As String
+    alignmentValue As Long
 End Type
 
 Private Type C2fbConstantBindingModel
@@ -383,6 +384,22 @@ Private Function C2fbRecordBindingHasFieldName( _
     Return 0
 End Function
 
+Private Function C2fbRecordBindingUnionArrayInitializerCount( _
+    ByRef recordBinding As C2fbRecordBindingModel _
+) As Long
+    If recordBinding.isUnion = 0 OrElse recordBinding.itemCount <= 0 Then _
+        Return 0
+
+    With recordBinding.items(0)
+        If .kind <> C2FB_RECORD_BINDING_ITEM_FIELD OrElse _
+           .arrayCount < 1 OrElse _
+           .arrayCount > MAX_C2FB_UNION_ARRAY_INITIALIZER_ELEMENTS OrElse _
+           .isBitField <> 0 OrElse .alignmentStorageType <> "" OrElse _
+           .fieldType = "" Then Return 0
+        Return .arrayCount
+    End With
+End Function
+
 Private Function C2fbRecordBindingFieldDeclarationText( _
     ByRef recordBinding As C2fbRecordBindingModel, _
     ByVal itemIndex As Long, ByVal fieldName As String, _
@@ -398,7 +415,7 @@ Private Function C2fbRecordBindingFieldDeclarationText( _
        alignmentCarrierIsUnionMember = 0 Then
         Dim wrapperHeader As String = fieldIndent & "Union"
         Select Case packValue
-        Case 1, 2, 4, 8
+        Case 1, 2, 4, 8, 16
             wrapperHeader &= " Field = " & Trim(Str(packValue))
         End Select
         fieldText = wrapperHeader
@@ -461,19 +478,56 @@ Private Sub FormatC2fbRecordBinding( _
         recordHeader &= " Field = 1"
     ElseIf alignedWrapper = 0 Then
         Select Case recordBinding.packValue
-        Case 1, 2, 4, 8
+            Case 1, 2, 4, 8, 16
             recordHeader &= " Field = " & Trim(Str(recordBinding.packValue))
         End Select
     End If
     WriteC2fbOutputLine(outputFile, recordHeader)
     Dim indentLevel As Long = 1
     If alignedWrapper <> 0 Then
-        WriteC2fbOutputLine(outputFile, "    Type")
+        Dim innerTypeHeader As String = "    Type"
+        If recordBinding.isPacked <> 0 AndAlso recordBinding.packValue = 0 Then
+            innerTypeHeader &= " Field = 1"
+        ElseIf recordBinding.packValue > 0 Then
+            innerTypeHeader &= " Field = " & Trim(Str(recordBinding.packValue))
+        End If
+        WriteC2fbOutputLine(outputFile, innerTypeHeader)
         indentLevel = 2
         If recordBinding.isUnion <> 0 Then
-            WriteC2fbOutputLine(outputFile, "        Union")
+            Dim innerUnionHeader As String = "        Union"
+            If recordBinding.isPacked <> 0 AndAlso recordBinding.packValue = 0 Then
+                innerUnionHeader &= " Field = 1"
+            ElseIf recordBinding.packValue > 0 Then
+                innerUnionHeader &= " Field = " & Trim(Str(recordBinding.packValue))
+            End If
+            WriteC2fbOutputLine(outputFile, innerUnionHeader)
             indentLevel = 3
         End If
+    End If
+    Dim unionArrayElementCount As Long = _
+        C2fbRecordBindingUnionArrayInitializerCount(recordBinding)
+    If unionArrayElementCount > 0 Then
+        Dim overlayPackValue As Long = recordBinding.packValue
+        If recordBinding.isPacked <> 0 AndAlso overlayPackValue = 0 Then _
+            overlayPackValue = 1
+        Dim overlayHeader As String = Space(indentLevel * 4) & "Type"
+        Select Case overlayPackValue
+        Case 1, 2, 4, 8, 16
+            overlayHeader &= " Field = " & Trim(Str(overlayPackValue))
+        End Select
+        WriteC2fbOutputLine(outputFile, overlayHeader)
+        For elementIndex As Long = 0 To unionArrayElementCount - 1
+            Dim elementName As String = _
+                "c2fb_array_initializer_element_" & Trim(Str(elementIndex))
+            While C2fbRecordBindingHasFieldName(recordBinding, elementName) <> 0
+                elementName &= "_"
+            Wend
+            WriteC2fbOutputLine( _
+                outputFile, Space((indentLevel + 1) * 4) & elementName & _
+                " As " & recordBinding.items(0).fieldType)
+        Next
+        WriteC2fbOutputLine( _
+            outputFile, Space(indentLevel * 4) & "End Type")
     End If
     If recordBinding.itemCount > 0 Then
         Dim aggregateLevel As Long = 0
@@ -487,7 +541,7 @@ Private Sub FormatC2fbRecordBinding( _
                     If .isUnion <> 0 Then nestedName = "Union"
                     Dim nestedHeader As String = nestedName
                     Select Case .packValue
-                    Case 1, 2, 4, 8
+        Case 1, 2, 4, 8, 16
                         nestedHeader &= " Field = " & Trim(Str(.packValue))
                     End Select
                     WriteC2fbOutputLine( _
@@ -512,7 +566,8 @@ Private Sub FormatC2fbRecordBinding( _
                         outputFile, C2fbRecordBindingFieldDeclarationText( _
                             recordBinding, itemIndex, .name, .fieldType, _
                             .arrayCount, .arrayBounds, .alignmentStorageType, _
-                            .packValue, .isBitField, .bitWidth, _
+                            IIf(.packValue > 0, .packValue, recordBinding.packValue), _
+                            .isBitField, .bitWidth, _
                             aggregateIsUnionStack(aggregateLevel), indentLevel))
                 Case C2FB_RECORD_BINDING_ITEM_ZERO_ARRAY
                     If .zeroArrayStorageName <> "" Then
@@ -565,6 +620,7 @@ Private Sub FormatC2fbRecordBinding( _
         Select Case recordBinding.alignmentValue
         Case 2: alignmentStorageType = "Short"
         Case 4: alignmentStorageType = "Long"
+        Case 16: alignmentStorageType = "Integer<128>"
         End Select
         WriteC2fbOutputLine(outputFile, "    " & alignmentFieldName & _
             " As " & alignmentStorageType)
@@ -626,8 +682,11 @@ Private Sub FormatC2fbTypeAlias( _
         WriteC2fbOutputLine(outputFile, "#ifndef " & guardName)
         WriteC2fbOutputLine(outputFile, "#define " & guardName)
     End If
-    WriteC2fbOutputLine( _
-        outputFile, "Type " & typeAlias.freeBasicName & " As " & typeAlias.targetType)
+    Dim declarationText As String = _
+        "Type " & typeAlias.freeBasicName & " As " & typeAlias.targetType
+    If typeAlias.alignmentValue > 0 Then _
+        declarationText &= " Field = " & Trim(Str(typeAlias.alignmentValue))
+    WriteC2fbOutputLine(outputFile, declarationText)
     If guardName <> "" Then _
         WriteC2fbOutputLine(outputFile, "#endif")
 End Sub
@@ -660,7 +719,20 @@ Private Sub WriteC2fbAbiTypeAliases( _
         End If
         WriteC2fbTypeAliasByName(outputFile, "c2fb_int64", "LongInt")
         WriteC2fbTypeAliasByName(outputFile, "c2fb_uint64", "ULongInt")
-        WriteC2fbTypeAliasByName(outputFile, "c2fb_size_t", "UInteger")
+        Dim sizeType As String
+        If translation.genericC.policy.typeOverrideCount > 0 Then
+            For overrideIndex As Long = 0 To _
+                    translation.genericC.policy.typeOverrideCount - 1
+                If translation.genericC.policy.typeOverrides(overrideIndex).sourceName = _
+                   "size_t" Then
+                    sizeType = translation.genericC.policy.typeOverrides( _
+                        overrideIndex).freeBasicType
+                    Exit For
+                End If
+            Next
+        End If
+        If sizeType = "" Then sizeType = "UInteger"
+        WriteC2fbTypeAliasByName(outputFile, "c2fb_size_t", sizeType)
     Else
         WriteC2fbTypeAliasByName(outputFile, "c2fb_c_int", "SQLITE_C_INT")
         WriteC2fbTypeAliasByName(outputFile, "c2fb_c_uint", "SQLITE_C_UINT")

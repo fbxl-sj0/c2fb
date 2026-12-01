@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "pattern": "objects.c",
+      "header_options": [
+        "--include-static-objects",
+        "--private-static-objects",
+        "--emit-source=*objects.in"
+      ],
+      "body_options": [
+        "--include-source-body=*objects.in"
+      ]
+    },
+    {
+      "pattern": "dxfclasses.c",
+      "header_options": [
+        "--include-static-objects",
+        "--private-static-objects",
+        "--emit-source=*dxfclasses.in"
+      ],
+      "body_options": [
+        "--include-source-body=*dxfclasses.in"
+      ]
+    },
+    {
+      "pattern": "decode_r11.c",
+      "header_options": [
+        "--expand-type=BITCODE_H",
+        "--expand-type=BITCODE_CMC"
+      ]
+    },
+    {
+      "pattern": "codepages.c",
+      "header_options": [
+        "--include-static-objects",
+        "--private-static-objects",
+        "--emit-source=src/codepages/*.h",
+        "--exclude-source=/usr/include/*",
+        "--exclude-source=/usr/lib/gcc/*"
+      ]
+    },
+    {
+      "pattern": "dwg_api.c",
+      "body_options": [
+        "--rename-proc=dwg_get_block_header=dwg_get_block_header_c2fb"
+      ]
+    },
+    {
+      "pattern": "in_json.c",
+      "body_options": [
+        "--include-header-inline-bodies",
+        "--include-header-body=jsmn_alloc_token",
+        "--include-header-body=jsmn_fill_token",
+        "--include-header-body=jsmn_init",
+        "--include-header-body=jsmn_parse_primitive",
+        "--include-header-body=jsmn_parse_string",
+        "--include-header-body=jsmn_parse"
+      ]
+    }
+  ]
+}

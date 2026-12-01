@@ -272,6 +272,18 @@ Private Sub TranslateCBodyFile( _
     If sourceLabel <> "" Then rootSourcePath = sourceLabel
     translation.body.includeGlobalDefinitions = _
         bodyOptions.includeGlobalDefinitions
+    Dim excludedProcedurePatterns As String = ""
+    Dim excludeIndex As Long
+    For excludeIndex = 0 To translation.genericC.policy.symbolExcludeCount - 1
+        With translation.genericC.policy.symbolExcludes(excludeIndex)
+            If .excludeKind = C2FB_GENERIC_SYMBOL_EXCLUDE_ANY OrElse _
+               .excludeKind = C2FB_GENERIC_SYMBOL_EXCLUDE_PROCEDURE Then
+                If excludedProcedurePatterns <> "" Then _
+                    excludedProcedurePatterns &= Chr(1)
+                excludedProcedurePatterns &= .sourceName
+            End If
+        End With
+    Next
     Dim declarationScan As C2fbDeclarationScanRequestModel
     ConfigureC2fbBodyDeclarationScanRequest( _
         declarationScan, inputPath, rootSourcePath)
@@ -283,6 +295,11 @@ Private Sub TranslateCBodyFile( _
         bodyOptions.includeHeaderBodyNames
     declarationScan.options.collectIncludedCSourceBodies = _
         bodyOptions.includeIncludedCSourceBodies
+    declarationScan.options.includeSourceBodyPatterns = _
+        bodyOptions.includeSourceBodyPatterns
+    ' Keep signatures for excluded functions so selected callers can resolve
+    ' their FreeBASIC declarations without retaining excluded function bodies.
+    declarationScan.options.excludeProcedurePatterns = ""
     If CollectC2fbDeclarationsInSourceUnit( _
         translation.sourceUnit, declarationScan) = 0 Then _
         Return
@@ -339,6 +356,10 @@ Private Sub TranslateCBodyFile( _
         bodyOptions.includeHeaderBodyNames
     bodyScan.options.collectIncludedCSourceBodies = _
         bodyOptions.includeIncludedCSourceBodies
+    bodyScan.options.includeSourceBodyPatterns = _
+        bodyOptions.includeSourceBodyPatterns
+    ' Let the scanner discard bodies that policy will exclude from lowering.
+    bodyScan.options.excludeProcedurePatterns = excludedProcedurePatterns
     Dim scanner As C2fbFunctionScanner
     If OpenC2fbFunctionScanner(scanner, bodyScan) = 0 Then _
         ReportError("cannot read C function source: " & inputPath)

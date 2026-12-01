@@ -93,6 +93,17 @@ Private Sub PrepareOneGenericForwardDeclaration( _
         End If
         freeBasicTagName = completePlan.freeBasicName
         forwardTargetName = completePlan.implementationName
+        If completePlan.isSupported = 0 OrElse completePlan.isExcluded <> 0 Then
+            Dim mappedTagType As String = GenericTypeOverrideInPolicy( _
+                translation.genericC.policy, tagName)
+            If mappedTagType <> "" Then
+                forwardTargetName = mappedTagType
+            Else
+                ' The C record exists, but C2FB cannot emit its layout. Keep
+                ' pointer-only uses representable without naming a missing UDT.
+                forwardTargetName = "Any"
+            End If
+        End If
     End If
 
     If tagIndex >= 0 Then
@@ -111,6 +122,16 @@ Private Sub PrepareOneGenericForwardDeclaration( _
         ' its layout has passed validation.
         translation.genericC.header.headerTypeAliases(tagIndex).isForward = 0
         tagAlreadyForward = 0
+    End If
+    If completePlanIndex < 0 AndAlso _
+       (tagIndex < 0 OrElse tagAlreadyForward <> 0) Then
+        Dim incompleteMappedTagType As String = GenericTypeOverrideInPolicy( _
+            translation.genericC.policy, tagName)
+        If incompleteMappedTagType <> "" Then
+            forwardTargetName = incompleteMappedTagType
+        Else
+            forwardTargetName = "Any"
+        End If
     End If
     Dim forwardAliasFlag As Long = CInt(completeTypeAvailable = 0) * -1
 
@@ -132,9 +153,20 @@ Private Sub PrepareOneGenericForwardDeclaration( _
                 outputNames(), outputNameCount)
         End If
     End If
-    If forwardTargetName = "" Then _
-        forwardTargetName = "_" & translation.genericC.policy.generatedNamePrefix & _
-            "record_" & freeBasicTagName
+    If forwardTargetName = "" Then
+        If completePlanIndex < 0 Then
+            Dim mappedTagType As String = GenericTypeOverrideInPolicy( _
+                translation.genericC.policy, tagName)
+            If mappedTagType <> "" Then
+                forwardTargetName = mappedTagType
+            Else
+                forwardTargetName = "Any"
+            End If
+        Else
+            forwardTargetName = "_" & translation.genericC.policy.generatedNamePrefix & _
+                "record_" & freeBasicTagName
+        End If
+    End If
 
     If tagIndex >= 0 AndAlso tagAlreadyForward = 0 Then
         With translation.genericC.header.headerTypeAliases(tagIndex)

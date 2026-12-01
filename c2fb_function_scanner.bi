@@ -36,6 +36,10 @@
 
 Private Const MAX_C2FB_FUNCTION_CONDITIONAL_DEPTH As Long = 256
 Private Const MAX_C2FB_NESTED_TAG_DEPTH As Long = 16
+' Buffer retained body text so a large C function does not reallocate per byte.
+Private Const C2FB_FUNCTION_BODY_BUFFER_BYTES As Long = 8192
+' Bound rescans on macro-expanded lines that contain many braces and quotes.
+Private Const MAX_C2FB_BODY_LINE_FAST_FORWARD_RUNS As Long = 16
 Private Declare Function IsIncludedPreprocessedCSource( _
     ByVal sourcePath As String _
 ) As Long
@@ -48,6 +52,8 @@ Private Type C2fbFunctionScannerBranchStateModel
     insideFunction As Long
     insideCLinkage As Long
     skipDeclarationTail As Long
+    skippingGlobalInitializer As Long
+    initializerBraceDepth As Long
     body As String
 End Type
 
@@ -451,7 +457,10 @@ Private Type C2fbFunctionScanner
     declarationBracketDepth As Long
     declarationBraceDepth As Long
     insideFunction As Long
+    retainCurrentFunctionBody As Long
     skipDeclarationTail As Long
+    skippingGlobalInitializer As Long
+    initializerBraceDepth As Long
     recordOpen As Long
     recordClosed As Long
     recordKind As C2fbRecordKind
@@ -477,7 +486,50 @@ Private Type C2fbFunctionScanner
     quote As Long
     escaped As Long
     currentSourceIsRoot As Long
+    currentSourceIsExcluded As Long
+    bodyBuffer As String * C2FB_FUNCTION_BODY_BUFFER_BYTES
+    bodyBufferLength As Long
+    bodyLineFastForwardRuns As Long
+    bodyLineFastPathDisabled As Long
 End Type
+
+Private Sub FlushC2fbFunctionBodyBuffer( _
+    ByRef scanner As C2fbFunctionScanner _
+)
+    If scanner.bodyBufferLength <= 0 Then Exit Sub
+    scanner.body &= Left(scanner.bodyBuffer, scanner.bodyBufferLength)
+    scanner.bodyBufferLength = 0
+End Sub
+
+Private Sub AppendC2fbFunctionBodyText( _
+    ByRef scanner As C2fbFunctionScanner, ByVal text As String _
+)
+    Dim textLength As Long = Len(text)
+    Dim textPosition As Long = 1
+    While textPosition <= textLength
+        If scanner.bodyBufferLength >= C2FB_FUNCTION_BODY_BUFFER_BYTES Then _
+            FlushC2fbFunctionBodyBuffer(scanner)
+
+        Dim availableLength As Long = _
+            C2FB_FUNCTION_BODY_BUFFER_BYTES - scanner.bodyBufferLength
+        Dim copyLength As Long = textLength - textPosition + 1
+        If copyLength > availableLength Then copyLength = availableLength
+        Mid( _
+            scanner.bodyBuffer, scanner.bodyBufferLength + 1, copyLength) = _
+            Mid(text, textPosition, copyLength)
+        scanner.bodyBufferLength += copyLength
+        textPosition += copyLength
+    Wend
+End Sub
+
+Private Sub AppendC2fbFunctionBodyByte( _
+    ByRef scanner As C2fbFunctionScanner, ByVal value As Long _
+)
+    If scanner.bodyBufferLength >= C2FB_FUNCTION_BODY_BUFFER_BYTES Then _
+        FlushC2fbFunctionBodyBuffer(scanner)
+    scanner.bodyBufferLength += 1
+    Mid(scanner.bodyBuffer, scanner.bodyBufferLength, 1) = Chr(value)
+End Sub
 
 Private Sub UpdateC2fbDeclarationGroupDepth( _
     ByRef scanner As C2fbFunctionScanner, ByVal currentByte As Long _
@@ -509,6 +561,11 @@ Private Sub InitializeC2fbDeclarationScanRequest( _
     request.options.collectHeaderInlineBodies = 0
     request.options.includeHeaderBodyNames = ""
     request.options.collectIncludedCSourceBodies = 0
+    request.options.includeSourceBodyPatterns = ""
+    request.options.excludeProcedurePatterns = ""
+    request.options.skipGlobalInitializerValues = 0
+    request.options.skipExcludedSourceContent = 0
+    request.options.excludeSourcePatterns = ""
 End Sub
 
 Private Sub ConfigureC2fbTranslationUnitScanRequest( _
@@ -567,6 +624,15 @@ Private Function ConfigureC2fbFunctionScannerSettings( _
         request.options.includeHeaderBodyNames
     settings.collectIncludedCSourceBodies = _
         request.options.collectIncludedCSourceBodies
+    settings.includeSourceBodyPatterns = _
+        request.options.includeSourceBodyPatterns
+    settings.excludeProcedurePatterns = _
+        request.options.excludeProcedurePatterns
+    settings.skipGlobalInitializerValues = _
+        request.options.skipGlobalInitializerValues
+    settings.skipExcludedSourceContent = _
+        request.options.skipExcludedSourceContent
+    settings.excludeSourcePatterns = request.options.excludeSourcePatterns
     settings.recognizeCLinkageBlocks = 0
     settings.resetConditionalBranches = 0
 
@@ -618,7 +684,13 @@ Private Function OpenC2fbFunctionScanner( _
     scanner.declarationBracketDepth = 0
     scanner.declarationBraceDepth = 0
     scanner.insideFunction = 0
+    scanner.retainCurrentFunctionBody = 0
     scanner.skipDeclarationTail = 0
+    scanner.skippingGlobalInitializer = 0
+    scanner.bodyBufferLength = 0
+    scanner.bodyLineFastForwardRuns = 0
+    scanner.bodyLineFastPathDisabled = 0
+    scanner.initializerBraceDepth = 0
     scanner.recordOpen = 0
     scanner.recordClosed = 0
     scanner.recordKind = C2FB_RECORD_KIND_NONE
@@ -641,11 +713,13 @@ Private Function OpenC2fbFunctionScanner( _
     Next
     scanner.declaration = ""
     scanner.body = ""
+    scanner.bodyBufferLength = 0
     scanner.conditionalDepth = 0
     scanner.skipDirectiveContinuation = 0
     scanner.quote = 0
     scanner.escaped = 0
     scanner.currentSourceIsRoot = -1
+    scanner.currentSourceIsExcluded = 0
     Return -1
 End Function
 
@@ -967,6 +1041,66 @@ Private Function IsIncludedPreprocessedCSource(ByVal sourcePath As String) As Lo
     Return 0
 End Function
 
+Private Function C2fbSourcePathMatchesAnyPattern( _
+    ByVal sourcePath As String, ByVal patternList As String _
+) As Long
+    If sourcePath = "" OrElse patternList = "" Then Return 0
+
+    Dim patternStart As Long = 1
+    While patternStart <= Len(patternList)
+        Dim patternEnd As Long = InStr(patternStart, patternList, "|")
+        If patternEnd = 0 Then patternEnd = Len(patternList) + 1
+        If patternEnd > patternStart Then
+            Dim sourcePattern As String = Mid( _
+                patternList, patternStart, patternEnd - patternStart)
+            If GenericSourcePathMatchesPatternInPolicy( _
+                sourcePath, sourcePattern) <> 0 Then Return -1
+        End If
+        patternStart = patternEnd + 1
+    Wend
+    Return 0
+End Function
+
+Private Function C2fbSourcePathMatchesAnyExcludedPattern( _
+    ByVal sourcePath As String, ByVal patternList As String _
+) As Long
+    If sourcePath = "" OrElse patternList = "" Then Return 0
+
+    Dim patternStart As Long = 1
+    While patternStart <= Len(patternList)
+        Dim patternEnd As Long = InStr(patternStart, patternList, Chr(1))
+        If patternEnd = 0 Then patternEnd = Len(patternList) + 1
+        If patternEnd > patternStart Then
+            Dim sourcePattern As String = Mid( _
+                patternList, patternStart, patternEnd - patternStart)
+            If GenericSourcePathMatchesPatternInPolicy( _
+                sourcePath, sourcePattern) <> 0 Then Return -1
+        End If
+        patternStart = patternEnd + 1
+    Wend
+    Return 0
+End Function
+
+Private Function C2fbFunctionNameIsExcluded( _
+    ByVal functionName As String, ByVal patternList As String _
+) As Long
+    If functionName = "" OrElse patternList = "" Then Return 0
+
+    Dim patternStart As Long = 1
+    While patternStart <= Len(patternList)
+        Dim patternEnd As Long = InStr(patternStart, patternList, Chr(1))
+        If patternEnd = 0 Then patternEnd = Len(patternList) + 1
+        If patternEnd > patternStart Then
+            Dim procedurePattern As String = Mid( _
+                patternList, patternStart, patternEnd - patternStart)
+            If GenericIdentifierMatchesPattern( _
+                functionName, procedurePattern) <> 0 Then Return -1
+        End If
+        patternStart = patternEnd + 1
+    Wend
+    Return 0
+End Function
+
 Private Function NextC2fbSourceItem( _
     ByRef sourceUnit As C2fbSourceUnitStateModel, _
     ByRef scanner As C2fbFunctionScanner, _
@@ -1011,11 +1145,23 @@ Private Function NextC2fbSourceItem( _
 
     While scanner.isFinished = 0
         If scanner.linePosition = 0 Then
-            If ReadC2fbPhysicalSourceLine( _
-                scanner.physicalLineReader, scanner.lineText) = 0 Then
+            Dim lineReadSucceeded As Long
+            If scanner.options.skipExcludedSourceContent <> 0 AndAlso _
+               scanner.currentSourceIsExcluded <> 0 Then
+                ' The preprocessor marker for the next source file is still needed,
+                ' but table rows in the excluded file do not need comment scanning.
+                lineReadSucceeded = ReadC2fbRawPhysicalSourceLine( _
+                    scanner.physicalLineReader, scanner.lineText)
+            Else
+                lineReadSucceeded = ReadC2fbPhysicalSourceLine( _
+                    scanner.physicalLineReader, scanner.lineText)
+            End If
+            If lineReadSucceeded = 0 Then
                 CloseC2fbFunctionScanner(scanner)
                 Return 0
             End If
+            scanner.bodyLineFastForwardRuns = 0
+            scanner.bodyLineFastPathDisabled = 0
             If C2fbScannerHasSourceLineLocations(scanner) <> 0 Then
                 sourceUnit.diagnosticState.currentSourceLocation.line = _
                     scanner.physicalLineReader.lineNumber
@@ -1027,6 +1173,22 @@ Private Function NextC2fbSourceItem( _
                 scanner.skipDirectiveContinuation = _
                     HasC2fbLineContinuation(scanner.lineText)
                 Continue While
+            End If
+
+            If scanner.options.skipExcludedSourceContent <> 0 AndAlso _
+               scanner.currentSourceIsExcluded <> 0 Then
+                Dim markerPosition As Long = 1
+                While markerPosition <= Len(scanner.lineText) AndAlso _
+                      IsSpaceByte(Asc(scanner.lineText, markerPosition)) <> 0
+                    markerPosition += 1
+                Wend
+                If markerPosition > Len(scanner.lineText) OrElse _
+                   Asc(scanner.lineText, markerPosition) <> Asc("#") Then
+                    scanner.linePosition = 0
+                    Continue While
+                End If
+                If markerPosition > 1 Then _
+                    scanner.lineText = Mid(scanner.lineText, markerPosition)
             End If
 
             Dim trimmedLine As String = LTrim(scanner.lineText)
@@ -1055,8 +1217,32 @@ Private Function NextC2fbSourceItem( _
                     If CPreprocessorLineMarkerLocation( _
                         directiveText, markerLocation) <> 0 Then
                         scanner.currentSourcePath = markerLocation.path
-                        scanner.currentSourceIsRoot = CSourcePathMatches( _
-                            scanner.rootSourcePath, markerLocation.path)
+                        scanner.currentSourceIsRoot = CInt( _
+                            CSourcePathMatches( _
+                                scanner.rootSourcePath, markerLocation.path) <> 0 OrElse _
+                            C2fbSourcePathMatchesAnyPattern( _
+                                markerLocation.path, _
+                                scanner.options.includeSourceBodyPatterns) <> 0)
+                        scanner.currentSourceIsExcluded = 0
+                        If scanner.options.skipExcludedSourceContent <> 0 AndAlso _
+                           scanner.braceDepth = 0 AndAlso _
+                           scanner.insideFunction = 0 AndAlso _
+                           scanner.recordOpen = 0 AndAlso _
+                           scanner.skipDeclarationTail = 0 AndAlso _
+                           scanner.skippingGlobalInitializer = 0 AndAlso _
+                           C2fbSourcePathMatchesAnyExcludedPattern( _
+                               markerLocation.path, _
+                               scanner.options.excludeSourcePatterns) <> 0 Then
+                            scanner.currentSourceIsExcluded = -1
+                            scanner.declaration = ""
+                            scanner.declarationStartLocation.line = 0
+                            scanner.declarationStartLocation.path = ""
+                            scanner.declarationStartLocation.column = 0
+                            scanner.declarationOriginCaptured = 0
+                            scanner.declarationParenDepth = 0
+                            scanner.declarationBracketDepth = 0
+                            scanner.declarationBraceDepth = 0
+                        End If
                         markerLocation.line -= 1
                         scanner.physicalLineReader.lineNumber = markerLocation.line
                         If scanner.physicalLineReader.lineNumber < 0 Then _
@@ -1068,10 +1254,12 @@ Private Function NextC2fbSourceItem( _
                             sourceUnit.diagnosticState.currentSourceLocation.column = 0
                         End If
                         If scanner.insideFunction <> 0 AndAlso _
-                           scanner.options.retainFunctionBodies <> 0 Then
-                            scanner.body &= " "
+                           scanner.retainCurrentFunctionBody <> 0 Then
+                            AppendC2fbFunctionBodyText(scanner, " ")
                         ElseIf scanner.braceDepth = 0 Then
-                            scanner.declaration &= " "
+                            If scanner.skippingGlobalInitializer = 0 AndAlso _
+                               scanner.currentSourceIsExcluded = 0 Then _
+                                scanner.declaration &= " "
                         ElseIf scanner.skipDeclarationTail = 2 Then
                             scanner.declaration &= " "
                         ElseIf scanner.recordOpen <> 0 Then
@@ -1083,6 +1271,12 @@ Private Function NextC2fbSourceItem( _
                         End If
                         Continue While
                     End If
+                End If
+
+                If scanner.options.skipExcludedSourceContent <> 0 AndAlso _
+                   scanner.currentSourceIsExcluded <> 0 Then
+                    scanner.linePosition = 0
+                    Continue While
                 End If
 
                 Dim directiveWord As String = ""
@@ -1097,6 +1291,7 @@ Private Function NextC2fbSourceItem( _
                     If scanner.options.resetConditionalBranches <> 0 Then
                         If scanner.conditionalDepth >= MAX_C2FB_FUNCTION_CONDITIONAL_DEPTH Then _
                             ReportError("C preprocessor nesting exceeds the scanner limit")
+                        FlushC2fbFunctionBodyBuffer(scanner)
                         With scanner.conditionalBranches(scanner.conditionalDepth)
                             .declaration = scanner.declaration
                             .declarationStartLocation = scanner.declarationStartLocation
@@ -1105,6 +1300,10 @@ Private Function NextC2fbSourceItem( _
                             .insideFunction = scanner.insideFunction
                             .insideCLinkage = scanner.insideCLinkage
                             .skipDeclarationTail = scanner.skipDeclarationTail
+                            .skippingGlobalInitializer = _
+                                scanner.skippingGlobalInitializer
+                            .initializerBraceDepth = _
+                                scanner.initializerBraceDepth
                             .body = scanner.body
                         End With
                     End If
@@ -1120,7 +1319,12 @@ Private Function NextC2fbSourceItem( _
                             scanner.insideFunction = .insideFunction
                             scanner.insideCLinkage = .insideCLinkage
                             scanner.skipDeclarationTail = .skipDeclarationTail
+                            scanner.skippingGlobalInitializer = _
+                                .skippingGlobalInitializer
+                            scanner.initializerBraceDepth = _
+                                .initializerBraceDepth
                             scanner.body = .body
+                            scanner.bodyBufferLength = 0
                         End With
                     End If
                 Case "endif"
@@ -1153,13 +1357,18 @@ Private Function NextC2fbSourceItem( _
                 End If
                 Continue While
             End If
+            If scanner.options.skipExcludedSourceContent <> 0 AndAlso _
+               scanner.currentSourceIsExcluded <> 0 Then
+                scanner.linePosition = 0
+                Continue While
+            End If
             scanner.linePosition = 1
         End If
 
         If scanner.linePosition > Len(scanner.lineText) Then
             If scanner.insideFunction <> 0 AndAlso _
-               scanner.options.retainFunctionBodies <> 0 Then _
-                scanner.body &= " "
+               scanner.retainCurrentFunctionBody <> 0 Then _
+                AppendC2fbFunctionBodyText(scanner, " ")
             If scanner.recordClosed <> 0 Then
                 scanner.recordTail &= " "
             ElseIf scanner.recordOpen <> 0 AndAlso scanner.braceDepth > 0 Then
@@ -1167,19 +1376,172 @@ Private Function NextC2fbSourceItem( _
             ElseIf scanner.skipDeclarationTail = 2 Then
                 scanner.declaration &= " "
             ElseIf scanner.braceDepth = 0 Then
-                scanner.declaration &= " "
+                If scanner.skippingGlobalInitializer = 0 Then _
+                    scanner.declaration &= " "
             End If
             scanner.linePosition = 0
             Continue While
         End If
 
+        If scanner.insideFunction <> 0 AndAlso _
+           scanner.retainCurrentFunctionBody <> 0 AndAlso _
+           scanner.quote = 0 AndAlso scanner.escaped = 0 AndAlso _
+           scanner.skippingGlobalInitializer = 0 AndAlso _
+           scanner.bodyLineFastPathDisabled = 0 Then
+            Dim nextBodySpecialPosition As Long = 0
+            Dim bodySpecialPosition As Long = InStr( _
+                scanner.linePosition, scanner.lineText, "{")
+            If bodySpecialPosition > 0 Then _
+                nextBodySpecialPosition = bodySpecialPosition
+            bodySpecialPosition = InStr( _
+                scanner.linePosition, scanner.lineText, "}")
+            If bodySpecialPosition > 0 AndAlso _
+               (nextBodySpecialPosition = 0 OrElse _
+                bodySpecialPosition < nextBodySpecialPosition) Then _
+                nextBodySpecialPosition = bodySpecialPosition
+            bodySpecialPosition = InStr( _
+                scanner.linePosition, scanner.lineText, Chr(34))
+            If bodySpecialPosition > 0 AndAlso _
+               (nextBodySpecialPosition = 0 OrElse _
+                bodySpecialPosition < nextBodySpecialPosition) Then _
+                nextBodySpecialPosition = bodySpecialPosition
+            bodySpecialPosition = InStr( _
+                scanner.linePosition, scanner.lineText, "'")
+            If bodySpecialPosition > 0 AndAlso _
+               (nextBodySpecialPosition = 0 OrElse _
+                bodySpecialPosition < nextBodySpecialPosition) Then _
+                nextBodySpecialPosition = bodySpecialPosition
+
+            If nextBodySpecialPosition = 0 Then
+                AppendC2fbFunctionBodyText( _
+                    scanner, Mid(scanner.lineText, scanner.linePosition))
+                scanner.linePosition = Len(scanner.lineText) + 1
+                Continue While
+            ElseIf nextBodySpecialPosition > scanner.linePosition Then
+                AppendC2fbFunctionBodyText( _
+                    scanner, Mid( _
+                        scanner.lineText, scanner.linePosition, _
+                        nextBodySpecialPosition - scanner.linePosition))
+                scanner.linePosition = nextBodySpecialPosition
+                scanner.bodyLineFastForwardRuns += 1
+                If scanner.bodyLineFastForwardRuns >= _
+                   MAX_C2FB_BODY_LINE_FAST_FORWARD_RUNS Then
+                    scanner.bodyLineFastPathDisabled = -1
+                Else
+                    Continue While
+                End If
+            Else
+                scanner.bodyLineFastForwardRuns += 1
+                If scanner.bodyLineFastForwardRuns >= _
+                   MAX_C2FB_BODY_LINE_FAST_FORWARD_RUNS Then _
+                    scanner.bodyLineFastPathDisabled = -1
+            End If
+        End If
+
+        If scanner.skipDeclarationTail = 2 AndAlso _
+           scanner.insideFunction = 0 AndAlso _
+           scanner.recordOpen = 0 AndAlso scanner.quote = 0 AndAlso _
+           scanner.skippingGlobalInitializer = 0 Then
+            ' Preserve plain initializer runs as one string append instead of
+            ' reallocating the declaration once for every table value byte.
+            Dim initializerRemainder As String = Mid( _
+                scanner.lineText, scanner.linePosition)
+            If InStr(initializerRemainder, "{") = 0 AndAlso _
+               InStr(initializerRemainder, "}") = 0 AndAlso _
+               InStr(initializerRemainder, ";") = 0 AndAlso _
+               InStr(initializerRemainder, Chr(34)) = 0 AndAlso _
+               InStr(initializerRemainder, "'") = 0 Then
+                scanner.declaration &= initializerRemainder
+                scanner.linePosition = Len(scanner.lineText) + 1
+                Continue While
+            End If
+        End If
+
+        If scanner.skippingGlobalInitializer <> 0 Then
+            If scanner.quote <> 0 Then
+                If scanner.escaped <> 0 Then
+                    scanner.escaped = 0
+                    scanner.linePosition += 1
+                    Continue While
+                End If
+
+                Dim quotePosition As Long = InStr( _
+                    scanner.linePosition, scanner.lineText, _
+                    Chr(scanner.quote))
+                Dim escapePosition As Long = InStr( _
+                    scanner.linePosition, scanner.lineText, Chr(92))
+                If quotePosition = 0 OrElse _
+                   (escapePosition > 0 AndAlso _
+                    escapePosition < quotePosition) Then _
+                    quotePosition = escapePosition
+                If quotePosition = 0 Then
+                    scanner.linePosition = Len(scanner.lineText) + 1
+                    Continue While
+                End If
+                scanner.linePosition = quotePosition
+            Else
+                Dim nextSpecialPosition As Long = 0
+                For specialCharacterIndex As Long = 0 To 4
+                    Dim specialCharacter As String
+                    Select Case specialCharacterIndex
+                    Case 0
+                        specialCharacter = Chr(34)
+                    Case 1
+                        specialCharacter = "'"
+                    Case 2
+                        specialCharacter = "{"
+                    Case 3
+                        specialCharacter = "}"
+                    Case Else
+                        specialCharacter = ";"
+                    End Select
+                    Dim specialPosition As Long = InStr( _
+                        scanner.linePosition, scanner.lineText, _
+                        specialCharacter)
+                    If specialPosition > 0 AndAlso _
+                       (nextSpecialPosition = 0 OrElse _
+                        specialPosition < nextSpecialPosition) Then _
+                        nextSpecialPosition = specialPosition
+                Next
+                If nextSpecialPosition = 0 Then
+                    scanner.linePosition = Len(scanner.lineText) + 1
+                    Continue While
+                End If
+                scanner.linePosition = nextSpecialPosition
+            End If
+        End If
+
         Dim currentByte As Long = Asc( _
             scanner.lineText, scanner.linePosition)
         scanner.linePosition += 1
+        If scanner.skippingGlobalInitializer <> 0 Then
+            If scanner.quote <> 0 Then
+                If scanner.escaped <> 0 Then
+                    scanner.escaped = 0
+                ElseIf currentByte = Asc(Chr(92)) Then
+                    scanner.escaped = -1
+                ElseIf currentByte = scanner.quote Then
+                    scanner.quote = 0
+                End If
+            ElseIf currentByte = Asc(Chr(34)) OrElse _
+                   currentByte = Asc("'") Then
+                scanner.quote = currentByte
+            ElseIf currentByte = Asc("{") Then
+                scanner.initializerBraceDepth += 1
+            ElseIf currentByte = Asc("}") Then
+                If scanner.initializerBraceDepth > 0 Then _
+                    scanner.initializerBraceDepth -= 1
+            ElseIf currentByte = Asc(";") AndAlso _
+                   scanner.initializerBraceDepth = 0 Then
+                scanner.skippingGlobalInitializer = 0
+                scanner.linePosition -= 1
+            End If
+            Continue While
+        End If
         If scanner.quote <> 0 Then
             If scanner.insideFunction <> 0 AndAlso _
-               scanner.options.retainFunctionBodies <> 0 Then _
-                scanner.body &= Chr(currentByte)
+               scanner.retainCurrentFunctionBody <> 0 Then _
+                AppendC2fbFunctionBodyByte(scanner, currentByte)
             If scanner.recordOpen <> 0 Then
                 If scanner.recordClosed <> 0 Then
                     scanner.recordTail &= Chr(currentByte)
@@ -1204,8 +1566,8 @@ Private Function NextC2fbSourceItem( _
                currentByte = Asc("'") Then
             scanner.quote = currentByte
             If scanner.insideFunction <> 0 AndAlso _
-               scanner.options.retainFunctionBodies <> 0 Then _
-                scanner.body &= Chr(currentByte)
+               scanner.retainCurrentFunctionBody <> 0 Then _
+                AppendC2fbFunctionBodyByte(scanner, currentByte)
             If scanner.recordOpen <> 0 Then
                 If scanner.recordClosed <> 0 Then
                     scanner.recordTail &= Chr(currentByte)
@@ -1338,9 +1700,19 @@ Private Function NextC2fbSourceItem( _
                 End If
                 If functionFound <> 0 Then
                     scanner.insideFunction = -1
+                    ' Keep excluded signatures without buffering their source text.
+                    scanner.retainCurrentFunctionBody = 0
+                    If scanner.options.retainFunctionBodies <> 0 AndAlso _
+                       C2fbFunctionNameIsExcluded( _
+                           sourceItem.declaration.sourceName, _
+                           scanner.options.excludeProcedurePatterns) = 0 Then
+                        scanner.retainCurrentFunctionBody = -1
+                    End If
                     scanner.body = ""
+                    scanner.bodyBufferLength = 0
                 Else
                     scanner.insideFunction = 0
+                    scanner.retainCurrentFunctionBody = 0
                     Dim hasInitializer As Long = _
                         C2fbHasTopLevelAssignment(scanner.declaration)
                     If scanner.options.collectRecordModels <> 0 Then
@@ -1457,13 +1829,37 @@ Private Function NextC2fbSourceItem( _
                     End If
                     scanner.declarationOriginCaptured = -1
                 End If
+                If scanner.options.skipGlobalInitializerValues <> 0 AndAlso _
+                   scanner.recordOpen = 0 AndAlso _
+                   scanner.skipDeclarationTail = 0 AndAlso _
+                   scanner.declarationParenDepth = 0 AndAlso _
+                   scanner.declarationBracketDepth = 0 AndAlso _
+                   scanner.declarationBraceDepth = 0 AndAlso _
+                   currentByte = Asc("=") Then
+                    Dim previousByte As Long = 0
+                    Dim nextByte As Long = 0
+                    If Len(scanner.declaration) > 0 Then _
+                        previousByte = Asc( _
+                            scanner.declaration, Len(scanner.declaration))
+                    If scanner.linePosition <= Len(scanner.lineText) Then _
+                        nextByte = Asc(scanner.lineText, scanner.linePosition)
+                    If previousByte <> Asc("=") AndAlso _
+                       previousByte <> Asc("!") AndAlso _
+                       previousByte <> Asc("<") AndAlso _
+                       previousByte <> Asc(">") AndAlso _
+                       nextByte <> Asc("=") Then
+                        scanner.skippingGlobalInitializer = -1
+                        scanner.initializerBraceDepth = 0
+                        Continue While
+                    End If
+                End If
                 scanner.declaration &= Chr(currentByte)
             End If
         ElseIf currentByte = Asc("{") Then
             scanner.braceDepth += 1
             If scanner.insideFunction <> 0 AndAlso _
-               scanner.options.retainFunctionBodies <> 0 Then _
-                scanner.body &= "{"
+               scanner.retainCurrentFunctionBody <> 0 Then _
+                AppendC2fbFunctionBodyText(scanner, "{")
             If scanner.recordOpen <> 0 AndAlso scanner.recordClosed = 0 Then
                 scanner.recordNested = -1
                 scanner.recordBody &= "{"
@@ -1478,6 +1874,7 @@ Private Function NextC2fbSourceItem( _
             scanner.braceDepth -= 1
             If scanner.braceDepth = 0 Then
                 If scanner.insideFunction <> 0 Then
+                    FlushC2fbFunctionBodyBuffer(scanner)
                     sourceItem.body = scanner.body
                     sourceItem.declaration.sourceSpan.endLocation = _
                         sourceUnit.diagnosticState.currentSourceLocation
@@ -1485,7 +1882,9 @@ Private Function NextC2fbSourceItem( _
                         sourceItem.declaration.sourceSpan.endLocation.line = _
                             scanner.physicalLineReader.lineNumber
                     scanner.insideFunction = 0
+                    scanner.retainCurrentFunctionBody = 0
                     scanner.body = ""
+                    scanner.bodyBufferLength = 0
                     scanner.declaration = ""
                     scanner.declarationStartLocation.line = 0
                     scanner.declarationStartLocation.path = ""
@@ -1505,8 +1904,8 @@ Private Function NextC2fbSourceItem( _
                     scanner.declarationOriginCaptured = 0
                 End If
             ElseIf scanner.insideFunction <> 0 Then
-                If scanner.options.retainFunctionBodies <> 0 Then _
-                    scanner.body &= "}"
+                If scanner.retainCurrentFunctionBody <> 0 Then _
+                    AppendC2fbFunctionBodyText(scanner, "}")
             ElseIf scanner.recordOpen <> 0 AndAlso scanner.recordClosed = 0 Then
                 scanner.recordBody &= "}"
             ElseIf scanner.recordOpen <> 0 AndAlso scanner.recordClosed <> 0 Then
@@ -1515,8 +1914,8 @@ Private Function NextC2fbSourceItem( _
                 scanner.declaration &= "}"
             End If
         ElseIf scanner.insideFunction <> 0 Then
-            If scanner.options.retainFunctionBodies <> 0 Then _
-                scanner.body &= Chr(currentByte)
+            If scanner.retainCurrentFunctionBody <> 0 Then _
+                AppendC2fbFunctionBodyByte(scanner, currentByte)
         ElseIf scanner.recordOpen <> 0 AndAlso scanner.recordClosed = 0 Then
             scanner.recordBody &= Chr(currentByte)
         ElseIf scanner.skipDeclarationTail = 2 Then
@@ -1695,8 +2094,13 @@ Private Function CollectC2fbDeclarationsInSourceUnit( _
         If sourceItem.declaration.isFunctionDefinition <> 0 Then
             If scanner.options.collectFunctionDefinitions <> 0 Then
                 AppendC2fbDeclarationInSourceUnit(sourceUnit, sourceItem.declaration)
-                CollectC2fbBlockLocalRecordDeclarationsInSourceUnit( _
-                    sourceUnit, sourceItem.body, sourceItem.declaration.sourceSpan.startLocation.path)
+                ' Keep excluded declarations for name resolution; skip body-local records.
+                If C2fbFunctionNameIsExcluded( _
+                    sourceItem.declaration.sourceName, _
+                    scanner.options.excludeProcedurePatterns) = 0 Then _
+                    CollectC2fbBlockLocalRecordDeclarationsInSourceUnit( _
+                        sourceUnit, sourceItem.body, _
+                        sourceItem.declaration.sourceSpan.startLocation.path)
             End If
             Continue While
         End If

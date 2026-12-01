@@ -22,9 +22,61 @@
         - Token scanning, statement control flow, or runtime helpers.
 '/
 
-' These declarations live with the other hoisted automatic storage. A bound
-' prevents a pathological expression from exhausting the generated procedure.
-Private Const MAX_EXPRESSION_TEMPORARIES As Long = 4096
+' These declarations live with the other hoisted automatic storage. Keep the
+' count finite, and let the declaration-byte and full-body limits bound memory.
+Private Const MAX_EXPRESSION_TEMPORARIES As Long = 131072
+Private Const MAX_TEMPORARY_DECLARATION_BYTES As Long = 16777216
+Private Const MAX_TRANSLATED_BODY_BYTES As Long = 67108864
+
+' C bodies can expand substantially through macros. Grow generated text
+' geometrically, and cap it before size arithmetic or allocation can overflow.
+Private Function AppendSimpleBodyTextBuffer( _
+    ByRef bufferText As String, ByRef bufferLength As Long, _
+    ByRef bufferCapacity As Long, ByVal addition As String, _
+    ByVal maximumBytes As Long _
+) As Long
+    If addition = "" Then Return -1
+    Dim additionLength As Long = Len(addition)
+    If additionLength <= 0 OrElse maximumBytes <= 0 OrElse _
+       additionLength > maximumBytes Then Return 0
+    If bufferLength > maximumBytes - additionLength Then Return 0
+
+    Dim requiredLength As Long = bufferLength + additionLength
+    If requiredLength > bufferCapacity Then
+        Dim nextCapacity As Long = bufferCapacity
+        If nextCapacity = 0 Then nextCapacity = 1024
+        While nextCapacity < requiredLength
+            If nextCapacity > maximumBytes \ 2 Then
+                nextCapacity = maximumBytes
+            Else
+                nextCapacity *= 2
+            End If
+        Wend
+        If nextCapacity < requiredLength Then Return 0
+
+        Dim nextBuffer As String = Space(nextCapacity)
+        If bufferLength > 0 Then _
+            Mid(nextBuffer, 1, bufferLength) = Left(bufferText, bufferLength)
+        bufferText = nextBuffer
+        bufferCapacity = nextCapacity
+    End If
+
+    Mid(bufferText, bufferLength + 1, additionLength) = addition
+    bufferLength = requiredLength
+    Return -1
+End Function
+
+' Macro-expanded functions can need many temporary declarations. Grow this
+' text buffer geometrically so each append does not copy all prior declarations.
+Private Function AppendSimpleBodyTemporaryDeclaration( _
+    ByRef context As SimpleBodyContext, ByVal declaration As String _
+) As Long
+    Return AppendSimpleBodyTextBuffer( _
+        context.temporaryDeclarations, _
+        context.temporaryDeclarationsLength, _
+        context.temporaryDeclarationsCapacity, declaration, _
+        MAX_TEMPORARY_DECLARATION_BYTES)
+End Function
 
 Private Function NewSimpleBodyTemporary( _
     ByRef context As SimpleBodyContext, ByVal typeName As String, _
@@ -34,9 +86,11 @@ Private Function NewSimpleBodyTemporary( _
     If context.temporarySerial >= MAX_EXPRESSION_TEMPORARIES Then Return ""
     Dim result As String = "c2fb_temp_" & Trim(Str(context.temporarySerial))
     context.temporarySerial += 1
-    context.declarations &= "    Dim " & result & " As " & typeName
-    If initialValue <> "" Then context.declarations &= " = " & initialValue
-    context.declarations &= Chr(10)
+    Dim declaration As String = "    Dim " & result & " As " & typeName
+    If initialValue <> "" Then declaration &= " = " & initialValue
+    declaration &= Chr(10)
+    If AppendSimpleBodyTemporaryDeclaration(context, declaration) = 0 Then _
+        Return ""
     Return result
 End Function
 
@@ -71,6 +125,18 @@ Private Function SimpleConvertedValue( _
     If halfFloatText <> "" Then Return halfFloatText
     If NormalizeFbBodyType(catalog, value.typeName) = normalizedTargetType Then _
         Return value.text
+    Dim unqualifiedSourceType As String = NormalizeFbBodyType( _
+        catalog, value.typeName)
+    If Left(unqualifiedSourceType, 6) = "Const " AndAlso _
+       InStr(unqualifiedSourceType, " Ptr") = 0 Then
+        unqualifiedSourceType = Mid(unqualifiedSourceType, 7)
+        If unqualifiedSourceType = normalizedTargetType AndAlso _
+           CBodyRecordName( _
+               translation, catalog, normalizedTargetType) <> "" Then
+            ' Top-level const does not stop C from copying a record value.
+            Return value.text
+        End If
+    End If
     If InStr(normalizedTargetType, " Ptr") <> 0 OrElse _
        IsCBodyCallbackTypeInContext(translation, normalizedTargetType) <> 0 Then
         Return SimpleValueCast( _

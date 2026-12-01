@@ -696,7 +696,7 @@ End Function
 ' Keep this list aligned with the non-QB keyword table in FBC's
 ' compiler/symbols/symb-keyword.bas. C2FB emits headers in the normal FB dialect.
 Private Const C2FB_FREEBASIC_MACRO_KEYWORDS As String = _
-    "|AND|OR|ANDALSO|ORELSE|XOR|EQV|IMP|NOT|MOD|SHL|SHR|NEW|DELETE|REM|DIM|ABS|SGN|FIX|" & _
+    "|AND|OR|ANDALSO|ORELSE|XOR|EQV|IMP|NOT|MOD|SHL|SHR|NEW|DELETE|REM|DIM|ABS|SGN|FIX|HEX|" & _
     "FRAC|INT|STATIC|SHARED|BOOLEAN|BYTE|UBYTE|SHORT|USHORT|INTEGER|UINTEGER|LONG|ULONG|" & _
     "LONGINT|ULONGINT|SINGLE|DOUBLE|STRING|ZSTRING|USTRING|UCHR|WSTRING|UNSIGNED|ANY|PTR|" & _
     "POINTER|TYPEOF|WHILE|UNTIL|WEND|CONTINUE|CBOOL|CBYTE|CSHORT|CINT|CLNG|CLNGINT|" & _
@@ -738,7 +738,7 @@ Private Function C2fbFreeBasicFieldIdentifierNeedsEscape( _
     Case "rgb"
         Return -1
     Case "and", "or", "andalso", "orelse", "xor", "eqv", "imp", "not", _
-         "mod", "shl", "shr", "new", "delete", "rem", "dim", "static", _
+         "mod", "shl", "shr", "new", "delete", "data", "rem", "dim", "static", _
          "as", "declare", "const", "enum", "public", "private", _
          "protected", "redim", "unicode"
         Return -1
@@ -1349,6 +1349,20 @@ Private Function GenericProcedureExcludedInPolicy( _
 ) As Long
     Return GenericSymbolExcludedByKindInPolicy( _
         policy, sourceName, C2FB_GENERIC_SYMBOL_EXCLUDE_PROCEDURE)
+End Function
+
+Private Function GenericAllProceduresExcludedInPolicy( _
+    ByRef policy As C2fbGenericCPolicyModel _
+) As Long
+    For excludeIndex As Long = 0 To policy.symbolExcludeCount - 1
+        With policy.symbolExcludes(excludeIndex)
+            If .sourceName = "*" AndAlso _
+               (.excludeKind = C2FB_GENERIC_SYMBOL_EXCLUDE_ANY OrElse _
+                .excludeKind = C2FB_GENERIC_SYMBOL_EXCLUDE_PROCEDURE) Then _
+                Return -1
+        End With
+    Next
+    Return 0
 End Function
 
 Private Function GenericVariableExcludedInPolicy( _
@@ -2276,6 +2290,37 @@ Private Sub AddGenericSourcePatternInPolicy( _
         policy.sourceIncludes(policy.sourceIncludeCount).automatic = isAutomatic
         policy.sourceIncludeCount += 1
     End If
+End Sub
+
+Private Sub ConfigureGenericHeaderSourceSkipOptions( _
+    ByRef policy As C2fbGenericCPolicyModel, _
+    ByRef scanOptions As C2fbFunctionScannerOptionsModel _
+)
+    If policy.includeStaticObjects = 0 Then
+        For excludeIndex As Long = 0 To policy.symbolExcludeCount - 1
+            With policy.symbolExcludes(excludeIndex)
+                If .sourceName = "*" AndAlso _
+                   (.excludeKind = C2FB_GENERIC_SYMBOL_EXCLUDE_ANY OrElse _
+                    .excludeKind = C2FB_GENERIC_SYMBOL_EXCLUDE_VARIABLE) Then
+                    ' Type-only scans do not need values from excluded tables.
+                    scanOptions.skipGlobalInitializerValues = -1
+                    Exit For
+                End If
+            End With
+        Next
+    End If
+
+    If policy.sourceExcludeCount = 0 Then Return
+    For sourceExcludeIndex As Long = 0 To policy.sourceExcludeCount - 1
+        If scanOptions.excludeSourcePatterns <> "" Then _
+            scanOptions.excludeSourcePatterns &= Chr(1)
+        scanOptions.excludeSourcePatterns &= _
+            policy.sourceExcludes(sourceExcludeIndex).pattern
+    Next
+    ' An explicitly excluded source contributes no declarations, even when
+    ' static objects from other source files remain in the type context.
+    If scanOptions.excludeSourcePatterns <> "" Then _
+        scanOptions.skipExcludedSourceContent = -1
 End Sub
 
 Private Sub AddGenericSourceRouteInPolicy( _

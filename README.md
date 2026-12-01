@@ -26,8 +26,10 @@ cd ../c2fb
 make test
 ```
 
-The Makefile test target defaults to the sibling `../freebasic-sqlite` checkout.
-For another checkout location, use
+The tools use the enclosing SQLite checkout when installed in `fb_tools/c2fb`.
+A standalone checkout uses its sibling `freebasic-sqlite`. The Coreutils
+copy under `fb_port/tools/c2fb` looks for `freebasic-sqlite` beside the
+Coreutils checkout. To select a different SQLite tree, use
 `make test SQLITE_SOURCE_DIR=/path/to/freebasic-sqlite`. Set
 `FBC_SOURCE_DIR=/path/to/fbc/src` to enable the optional compiler-source
 probes. The Python test runner accepts these locations through
@@ -1106,6 +1108,18 @@ must be provided by another translated module or linked library.
 original linker names. Static objects retain module-private storage; non-static
 objects use FreeBASIC shared storage and `Alias`. The option enables preprocessor
 source markers to distinguish implementation files from included declarations.
+Repeat `--include-source-body=Pattern` when a generated C implementation uses a
+`#line` marker to name a template or input file. Matching source origins are
+treated as part of the selected translation unit for function bodies and global
+definitions. For example, a gperf-generated source can include its generated
+functions and data with `--include-source-body=*objects.in`.
+The `profiles/libredwg-0.14-units.json` source-unit manifest applies the needed
+origin patterns and private string-pool storage to LibreDWG 0.14's generated
+`objects.c` and `dxfclasses.c` units. It also includes private codepage
+tables, selects the jsmn parser and helpers used by `in_json.c`, and gives
+`dwg_get_block_header` a distinct BASIC name while preserving its C symbol.
+For a declarations-only scan that skips the large codepage tables, add
+`--header-option='--exclude-source=src/codepages/*.h'`.
 Repeat `--type-map=CName=FbType` to bind a C type name to an existing FreeBASIC type.
 The source directory also supplies the `.bi` include for a referenced typed
 external object when that file defines its record layout.

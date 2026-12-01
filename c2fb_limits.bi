@@ -39,7 +39,7 @@ Private Const MAX_C2FB_BODY_DIAGNOSTIC_COMMENT_LENGTH As Long = 512
 ' Start body candidate storage small and grow it as source functions are found.
 Private Const INITIAL_BODY_CANDIDATE_CAPACITY As Long = 128
 ' FreeBASIC stores pointer depth in FB_DATATYPE_PTRMASK with eight levels.
-' Source: /home/jkfirth/fbc/src/compiler/symbols/symb.bi (FB_DT_PTRLEVELS).
+' Source: src/compiler/symbols/symb.bi in the FreeBASIC tree (FB_DT_PTRLEVELS).
 Private Const MAX_FREEBASIC_POINTER_LEVELS As Long = 8
 ' Platform SDK headers can contribute many declarations that are not functions
 ' in the selected source file, so declaration storage has its own larger bound.
@@ -71,7 +71,9 @@ Private Const MAX_GENERIC_HEADER_OCCURRENCES As Long = _
 ' Body globals come from the same collected top-level declaration set.
 Private Const MAX_BODY_EXTERNAL_OBJECTS As Long = MAX_DECLARATIONS
 Private Const MAX_GENERIC_COMPILER_ARGUMENTS As Long = MAX_FUNCTIONS * 2
-Private Const MAX_SIMPLE_VARIABLES As Long = 512
+' DWG spec expansion can create several thousand scoped local aliases in one function.
+' Keep each per-function workspace bounded without rejecting those generated bodies.
+Private Const MAX_SIMPLE_VARIABLES As Long = 8192
 ' Automatic body-local array paths are capped to keep generated candidates bounded.
 ' Keep compiler-emitted inline local arrays bounded; larger valid local arrays
 ' use FreeBASIC's managed dynamic-array storage.
@@ -86,8 +88,10 @@ Private Const MAX_C2FB_UNION_ARRAY_INITIALIZER_ELEMENTS As Long = 2
 Private Const MAX_DYNAMIC_ARRAY_INITIALIZER_COUNT As Long = 262144
 ' Permit large zero-initialized static I/O buffers without expanding elements.
 Private Const MAX_STATIC_LOCAL_ARRAY_COUNT As Long = 524288
-' Static C tables need more initializer elements than a body-local declaration.
-Private Const MAX_GENERIC_STATIC_INITIALIZER_VALUES As Long = 65535
+' CP932.h contains 100,866 values; this cap leaves table and token headroom.
+Private Const MAX_GENERIC_STATIC_INITIALIZER_VALUES As Long = 120000
+' Bound one generated initializer string while building it in linear time.
+Private Const MAX_GENERIC_STATIC_INITIALIZER_TEXT_BYTES As LongInt = 268435456LL
 ' Bound decoded C string literals before expanding them into static array values.
 Private Const MAX_C_STRING_LITERAL_BYTES As Long = 65535
 ' Bound exact compile-time hexadecimal-float conversion work and output size.

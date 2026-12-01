@@ -17,6 +17,7 @@
         - Give anonymous C records a stable path through their containing field.
         - Match existing BASIC record names through corresponding fields.
         - Generate private BASIC layouts for safe, complete source-local structs.
+        - Resolve generated tail accessors for inline generic-header records.
         - Prefer an exact C record tag before resolving typedef aliases.
         - Supply C member types when the port stores a pointer as Any Ptr.
 
@@ -1059,7 +1060,8 @@ End Sub
 Private Function CBodyGenericFlexibleArrayAccessorName( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
-    ByVal sourceFieldIndex As Long _
+    ByVal sourceFieldIndex As Long, _
+    ByVal mappedOwnerName As String = "" _
 ) As String
     If sourceFieldIndex < 0 OrElse _
        sourceFieldIndex >= translation.body.recordFieldCount Then Return ""
@@ -1096,6 +1098,10 @@ Private Function CBodyGenericFlexibleArrayAccessorName( _
     If generatedPrefix = "" Then generatedPrefix = "c2fb_"
     Dim fbRecordName As String = _
         MappedFbBodyRecord(translation, catalog, ownerName)
+    If fbRecordName = "" AndAlso _
+       translation.target.profile = C2FB_TARGET_GENERIC Then
+        fbRecordName = mappedOwnerName
+    End If
     If fbRecordName = "" Then Return ""
 
     If translation.target.profile = C2FB_TARGET_SQLITE Then
@@ -1104,6 +1110,10 @@ Private Function CBodyGenericFlexibleArrayAccessorName( _
         If fbRecordName <> generatedPrefix & ownerName Then Return ""
     End If
 
+    If InStr(LCase(ownerName), "_c2fb_inline_") <> 0 OrElse _
+       InStr(LCase(fbRecordName), "_c2fb_inline_") <> 0 Then
+        Return fbRecordName & "_" & fieldName & "_tail_ptr"
+    End If
     Return generatedPrefix & ownerName & "_" & fieldName & "_tail_ptr"
 End Function
 

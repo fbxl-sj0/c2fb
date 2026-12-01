@@ -18,6 +18,8 @@ import shlex
 import subprocess
 import tempfile
 
+from c2fb_sqlite_paths import default_sqlite_source
+
 
 FREEBASIC_STRING_RE = re.compile(r'"(?:[^"]|"")*"')
 FREEBASIC_APOSTROPHE_COMMENT_RE = re.compile(r"'[^\r\n]*")
@@ -194,7 +196,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--fb-source", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "fb_src")
+                        default=default_sqlite_source() / "fb_src")
     parser.add_argument("--fbc", default="fbc")
     parser.add_argument("--threadsafe", choices=("0", "1"), default="1")
     parser.add_argument("--report", type=Path)

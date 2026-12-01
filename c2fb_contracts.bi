@@ -219,7 +219,8 @@ Private Declare Function RegisterCBodyAnonymousRecord( _
 ) As Long
 Declare Function CBodyRecordSizeIsKnown( _
     ByRef translation As C2fbTranslationContext, _
-    ByRef catalog As C2fbProjectCatalog, ByVal sourceName As String _
+    ByRef catalog As C2fbProjectCatalog, ByVal sourceName As String, _
+    ByVal freeBasicType As String = "" _
 ) As Long
 Private Declare Function GenericHeaderSimpleRecordSizeInBytes( _
     ByRef translation As C2fbTranslationContext, _

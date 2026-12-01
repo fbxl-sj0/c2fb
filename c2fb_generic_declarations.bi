@@ -1700,6 +1700,138 @@ Private Function GenericModuleStaticInitializerHasCTypeCast( _
     Return 0
 End Function
 
+Private Function BuildGenericStaticInitializerValueList( _
+    values() As String, ByVal valueCount As Long, _
+    ByVal separator As String, ByRef listText As String _
+) As Long
+    listText = ""
+    If valueCount < 0 OrElse _
+       valueCount > MAX_GENERIC_STATIC_INITIALIZER_VALUES Then Return 0
+    If valueCount = 0 Then Return -1
+
+    Dim firstValueIndex As Long = LBound(values)
+    If valueCount - 1 > UBound(values) - firstValueIndex Then Return 0
+    Dim separatorLength As Long = Len(separator)
+    Dim outputLength As LongInt = 0
+
+    For valueIndex As Long = 0 To valueCount - 1
+        If valueIndex > 0 Then
+            If separatorLength > _
+               MAX_GENERIC_STATIC_INITIALIZER_TEXT_BYTES - outputLength Then _
+                Return 0
+            outputLength += separatorLength
+        End If
+
+        Dim itemText As String = values(firstValueIndex + valueIndex)
+        Dim itemLength As Long = Len(itemText)
+        If itemLength > _
+           MAX_GENERIC_STATIC_INITIALIZER_TEXT_BYTES - outputLength Then _
+            Return 0
+        outputLength += itemLength
+    Next
+
+    ' Allocate once so large tables do not repeatedly copy the growing string.
+    If outputLength > 0 Then listText = Space(CLng(outputLength))
+    If Len(listText) <> outputLength Then
+        listText = ""
+        Return 0
+    End If
+
+    Dim outputPosition As Long = 1
+    For valueIndex As Long = 0 To valueCount - 1
+        If valueIndex > 0 AndAlso separatorLength > 0 Then
+            Mid(listText, outputPosition, separatorLength) = separator
+            outputPosition += separatorLength
+        End If
+        Dim itemText As String = values(firstValueIndex + valueIndex)
+        Dim itemLength As Long = Len(itemText)
+        If itemLength > 0 Then
+            Mid(listText, outputPosition, itemLength) = itemText
+            outputPosition += itemLength
+        End If
+    Next
+    If outputPosition <> outputLength + 1 Then
+        listText = ""
+        Return 0
+    End If
+    Return -1
+End Function
+
+Private Function TranslateGenericSimpleIntegerInitializer( _
+    ByVal sourceText As String, ByVal freeBasicType As String, _
+    ByRef initialValue As String _
+) As Long
+    initialValue = ""
+    Dim typeName As String = Trim(freeBasicType)
+    If Left(LCase(typeName), Len("const ")) = "const " Then _
+        typeName = Trim(Mid(typeName, Len("const ") + 1))
+
+    Dim maximumValue As Long = -1
+    Select Case LCase(typeName)
+    Case "byte", "c2fb_c_char", "int8_t", "c2fb_int8_t"
+        maximumValue = 127
+    Case "ubyte", "c2fb_c_uchar", "uint8_t", "c2fb_uint8_t"
+        maximumValue = 255
+    Case "short", "c2fb_c_short", "int16_t", "c2fb_int16_t"
+        maximumValue = 32767
+    Case "ushort", "c2fb_c_ushort", "uint16_t", "c2fb_uint16_t"
+        maximumValue = 65535
+    Case "long", "ulong", "integer", "uinteger", _
+         "clong", "culong", "c2fb_c_int", "c2fb_c_uint", _
+         "c2fb_c_long", "c2fb_c_ulong", "int32_t", _
+         "uint32_t", "c2fb_int32_t", "c2fb_uint32_t", _
+         "longint", "ulongint", "c2fb_int64", "c2fb_uint64", _
+         "int64_t", "uint64_t"
+        maximumValue = 2147483647
+    Case Else
+        Return 0
+    End Select
+
+    sourceText = Trim(sourceText)
+    Dim literalLength As Long = Len(sourceText)
+    If literalLength <= 0 Then Return 0
+
+    Dim radix As Long = 10
+    Dim firstDigitPosition As Long = 1
+    If literalLength >= 3 AndAlso Asc(sourceText, 1) = Asc("0") AndAlso _
+       (Asc(sourceText, 2) = Asc("x") OrElse _
+        Asc(sourceText, 2) = Asc("X")) Then
+        ' Codepage tables use plain hexadecimal values, which FreeBASIC can
+        ' represent directly after changing the C prefix.
+        radix = 16
+        firstDigitPosition = 3
+    ElseIf literalLength > 1 AndAlso _
+           Asc(sourceText, 1) = Asc("0") Then
+        ' Leading-zero C integers are octal and stay on the general path.
+        Return 0
+    End If
+
+    Dim integerValue As Long = 0
+    For position As Long = firstDigitPosition To literalLength
+        Dim characterValue As Long = Asc(sourceText, position)
+        Dim digit As Long = -1
+        If characterValue >= Asc("0") AndAlso _
+           characterValue <= Asc("9") Then
+            digit = characterValue - Asc("0")
+        ElseIf radix = 16 AndAlso characterValue >= Asc("a") AndAlso _
+               characterValue <= Asc("f") Then
+            digit = characterValue - Asc("a") + 10
+        ElseIf radix = 16 AndAlso characterValue >= Asc("A") AndAlso _
+               characterValue <= Asc("F") Then
+            digit = characterValue - Asc("A") + 10
+        End If
+        If digit < 0 OrElse digit >= radix OrElse _
+           integerValue > (maximumValue - digit) \ radix Then Return 0
+        integerValue = integerValue * radix + digit
+    Next
+    If radix = 16 Then
+        initialValue = "&h" & UCase(Mid(sourceText, 3))
+    Else
+        initialValue = sourceText
+    End If
+    Return -1
+End Function
+
 Private Function TranslateGenericModuleStaticInitializer( _
     ByRef translation As C2fbTranslationContext, _
     ByVal sourceText As String, ByVal freeBasicType As String, _
@@ -1712,6 +1844,12 @@ Private Function TranslateGenericModuleStaticInitializer( _
     sourceText = Trim(sourceText)
     initialValue = ""
     If sourceText = "" Then Return -1
+    If isArray = 0 AndAlso isPointerLike = 0 AndAlso _
+       isCallbackObject = 0 Then
+        If TranslateGenericSimpleIntegerInitializer( _
+            sourceText, freeBasicType, initialValue) <> 0 Then _
+            Return -1
+    End If
     If isArray = 0 AndAlso isPointerLike = 0 AndAlso _
        isCallbackObject = 0 AndAlso _
        (InStr(sourceText, "?") <> 0 OrElse _
@@ -1876,24 +2014,27 @@ Private Function TranslateGenericModuleStaticInitializer( _
             Next
 
             Dim translatedArrayInitializer As String
-            For valueIndex As Long = 0 To arrayCount - 1
-                If valueIndex > 0 Then translatedArrayInitializer &= ", "
-                translatedArrayInitializer &= translatedArrayValues(valueIndex)
-            Next
+            If BuildGenericStaticInitializerValueList( _
+                translatedArrayValues(), arrayCount, ", ", _
+                translatedArrayInitializer) = 0 Then Return 0
             initialValue = "{" & translatedArrayInitializer & "}"
             Return -1
         End If
 
-        Dim translatedValues As String
+        Dim translatedValueList() As String
+        ReDim translatedValueList(0 To valueCount - 1)
         For valueIndex As Long = 0 To valueCount - 1
             Dim translatedValue As String
             If TranslateGenericModuleStaticInitializer( _
                 translation, values(valueIndex), freeBasicType, 0, _
                 isPointerLike, isCallbackObject, 0, 0, 0, arrayCount, _
                 translatedValue, selfSourceName) = 0 Then Return 0
-            If valueIndex > 0 Then translatedValues &= ", "
-            translatedValues &= translatedValue
+            translatedValueList(valueIndex) = translatedValue
         Next
+        Dim translatedValues As String
+        If BuildGenericStaticInitializerValueList( _
+            translatedValueList(), valueCount, ", ", translatedValues) = 0 Then _
+            Return 0
         initialValue = "{" & translatedValues & "}"
         Return -1
     End If

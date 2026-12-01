@@ -81,7 +81,8 @@ Private Function ReadSimpleCharArrayStringInitializer( _
         ' C permits a fixed character array to omit only the literal's final NUL.
         Dim elements() As String
         Dim elementCount As Long
-        If SplitSimpleCList(values, elements(), elementCount) = 0 OrElse _
+        If SplitSimpleCList( _
+            values, elements(), elementCount, 0, byteCount) = 0 OrElse _
            elementCount <> byteCount Then Return 0
         valueCount = elementCount - 1
         values = ""
@@ -3064,7 +3065,9 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
                     Dim initialText As String = Trim(Mid(initializerText, 2, Len(initializerText) - 2))
                     If Right(initialText, 1) = "," Then _
                         initialText = RTrim(Left(initialText, Len(initialText) - 1))
-                    If SplitSimpleCList(initialText, initialValues(), initialValueCount) = 0 Then Return 0
+                    If SplitSimpleCList( _
+                        initialText, initialValues(), initialValueCount, 0, _
+                        MAX_GENERIC_STATIC_INITIALIZER_VALUES) = 0 Then Return 0
                     Dim nextElementIndex As Long = 0
                     Dim maximumElementIndex As Long = -1
                     For valueIndex As Long = 0 To initialValueCount - 1
@@ -3166,6 +3169,14 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
         ElseIf arrayBound = "" Then
             Return 0
         End If
+        If arrayDimensionCount = 1 Then
+            ' A typedef array adds dimensions after the declared brackets.
+            ' Keep the written dimension available for that later expansion.
+            ReDim arrayDimensionBounds(0 To 0)
+            ReDim arrayDimensionCounts(0 To 0)
+            arrayDimensionBounds(0) = arrayBound
+            arrayDimensionCounts(0) = arrayCount
+        End If
         If arrayDimensionCount = 1 Then arrayDimensions = arrayBound
     End If
     If openingBracket >= 0 AndAlso arrayRank = 1 AndAlso _
@@ -3246,8 +3257,9 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
             End If
         End With
     End If
-    If nameIndex <= 0 OrElse IsIdentifierToken(tokens(nameIndex)) = 0 OrElse _
-       IsTypeOrQualifierTokenInContext(translation, tokens(nameIndex)) <> 0 Then Return 0
+    If nameIndex <= 0 OrElse IsIdentifierToken(tokens(nameIndex)) = 0 Then Return 0
+    ' The declared object can have the same spelling as a visible typedef.
+    ' C resolves that final identifier as a declarator name in this position.
     For i As Long = 0 To nameIndex - 1
         If tokens(i) = "," OrElse tokens(i) = "extern" Then Return 0
     Next
@@ -3288,6 +3300,38 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
     Dim variableType As String = resolvedVariableType.freeBasicType
     Dim pointerCount As Long = resolvedVariableType.pointerCount
     Dim isConst As Long = resolvedVariableType.isConst
+    Dim localPointerToArrayAliasIndex As Long = -1
+    If pointerCount = 1 AndAlso openingBracket < 0 AndAlso _
+       localArrayTypedefAliasIndex < 0 Then
+        Dim pointerArrayTypedefName As String
+        Dim pointerArrayTypedefNameIsAmbiguous As Long = 0
+        For typeIndex As Long = 0 To nameIndex - 1
+            Select Case tokens(typeIndex)
+            Case "const", "volatile", "restrict", "__restrict", _
+                 "__restrict__", "static", "auto", "register", "*"
+                Continue For
+            End Select
+            If IsIdentifierToken(tokens(typeIndex)) = 0 Then Continue For
+            If pointerArrayTypedefName <> "" Then
+                pointerArrayTypedefNameIsAmbiguous = -1
+                Exit For
+            End If
+            pointerArrayTypedefName = tokens(typeIndex)
+        Next
+        If pointerArrayTypedefNameIsAmbiguous = 0 AndAlso _
+           pointerArrayTypedefName <> "" Then
+            localPointerToArrayAliasIndex = _
+                CBodyArrayTypeAliasIndexInContext( _
+                    translation, pointerArrayTypedefName)
+        End If
+    End If
+    If alignmentValue > 1 AndAlso pointerCount > 0 AndAlso _
+       alignmentValue <= SizeOf(Any Ptr) Then
+        ' C implementations require pointer objects to satisfy pointer
+        ' alignment already. A weaker requested alignment adds no storage
+        ' constraint to the FreeBASIC local.
+        alignmentValue = 0
+    End If
     If resolvedVariableType.volatileMask <> 0 AndAlso arrayRank > 1 Then
         RecordSimpleBodyFailure( _
             context, "unsupported-volatile-array", _
@@ -3626,6 +3670,33 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
     localCount += 1
     parameterNames(symbolCount) = variableName
     parameterAliases(symbolCount) = "local" & Trim(Str(context.localSerial))
+    If localPointerToArrayAliasIndex >= 0 Then
+        Dim pointerToArrayElementType As String = _
+            translation.body.aliases( _
+                localPointerToArrayAliasIndex).arrayElementType
+        Dim pointerToArrayElementCount As Long = _
+            translation.body.aliases( _
+                localPointerToArrayAliasIndex).arrayCount
+        Dim pointerToArrayIsConst As Long = 0
+        For pointerQualifierIndex As Long = 0 To nameIndex - 1
+            If tokens(pointerQualifierIndex) = "*" Then Exit For
+            If tokens(pointerQualifierIndex) = "const" Then _
+                pointerToArrayIsConst = -1
+        Next
+        If pointerToArrayIsConst <> 0 AndAlso _
+           Left(LCase(pointerToArrayElementType), Len("const ")) <> "const " Then _
+            pointerToArrayElementType = _
+                "Const " & pointerToArrayElementType
+        If RegisterSimpleBodyPointerToArrayLocal( _
+            context, parameterAliases(symbolCount), pointerToArrayElementType, _
+            pointerToArrayElementCount, pointerToArrayIsConst) = 0 Then
+            RecordSimpleBodyFailure( _
+                context, "unsupported-local-pointer-to-array", _
+                "could not retain the array width for local pointer: " & _
+                variableName)
+            Return 0
+        End If
+    End If
     Dim volatileLocalPointerCount As Long = pointerCount
     If resolvedVariableType.volatileMask <> 0 AndAlso _
        (arrayCount > 0 OrElse isSymbolicArrayBound <> 0) Then _
@@ -3747,7 +3818,8 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
                     If Right(initializerText, 1) = "," Then _
                         initializerText = RTrim(Left(initializerText, Len(initializerText) - 1))
                     If SplitSimpleCList( _
-                        initializerText, values(), valueCount) = 0 OrElse _
+                        initializerText, values(), valueCount, 0, _
+                        MAX_GENERIC_STATIC_INITIALIZER_VALUES) = 0 OrElse _
                        valueCount > arrayCount Then
                         RecordSimpleBodyFailure( _
                             context, "unsupported-static-array-initializer", _
@@ -3992,8 +4064,11 @@ Private Function TranslateSingleDeclarationStatementWithTokens( _
                 arrayCount, isRecordArray) = 0 OrElse _
                valueCount <> arrayCount Then Return 0
         ElseIf staticStringInitializer <> 0 Then
+            ' A string initializer expands to one value per byte, beyond the
+            ' default comma-list limit used for local variable declarations.
             If SplitSimpleCList( _
-                staticStringValues, values(), valueCount) = 0 OrElse _
+                staticStringValues, values(), valueCount, 0, _
+                staticStringByteCount) = 0 OrElse _
                valueCount > arrayCount Then Return 0
         Else
             If Left(initializerText, 1) <> "{" OrElse _
@@ -4190,6 +4265,73 @@ Private Function StripSimpleNonsemanticAttributes( _
 End Function
 
 
+Private Function ReadSimpleGnuAlignedAttribute( _
+    ByVal sourceText As String, ByVal attributePosition As Long, _
+    ByRef attributeEnd As Long, ByRef alignmentValue As Long _
+) As Long
+    attributeEnd = attributePosition
+    alignmentValue = 0
+    Const attributeName As String = "__attribute__"
+    If Mid(sourceText, attributePosition, Len(attributeName)) <> attributeName OrElse _
+       (attributePosition > 1 AndAlso _
+        IsIdentifierPart(Asc(sourceText, attributePosition - 1)) <> 0) Then _
+        Return 0
+
+    Dim afterName As Long = attributePosition + Len(attributeName)
+    If afterName <= Len(sourceText) AndAlso _
+       IsIdentifierPart(Asc(sourceText, afterName)) <> 0 Then Return 0
+    SkipCSpaces(sourceText, afterName)
+    If afterName > Len(sourceText) OrElse _
+       Asc(sourceText, afterName) <> Asc("(") Then Return 0
+
+    Dim attributeGroupEnd As Long = afterName
+    If ScanSimpleExpressionGroup( _
+        sourceText, attributeGroupEnd, Asc("("), Asc(")")) = 0 Then _
+        Return 0
+    Dim attributeBody As String = Trim(Mid( _
+        sourceText, afterName + 1, attributeGroupEnd - afterName - 2))
+    Do
+        If Left(attributeBody, 1) <> "(" OrElse _
+           Right(attributeBody, 1) <> ")" Then Exit Do
+        Dim outerGroupEnd As Long = 1
+        If ScanSimpleExpressionGroup( _
+            attributeBody, outerGroupEnd, Asc("("), Asc(")")) = 0 OrElse _
+           outerGroupEnd <= Len(attributeBody) Then Exit Do
+        attributeBody = Trim(Mid( _
+            attributeBody, 2, Len(attributeBody) - 2))
+    Loop
+
+    Dim nameEnd As Long = 1
+    SkipCSpaces(attributeBody, nameEnd)
+    If nameEnd > Len(attributeBody) OrElse _
+       IsIdentifierStart(Asc(attributeBody, nameEnd)) = 0 Then Return 0
+    Dim alignmentName As String
+    While nameEnd <= Len(attributeBody) AndAlso _
+          IsIdentifierPart(Asc(attributeBody, nameEnd)) <> 0
+        alignmentName &= Mid(attributeBody, nameEnd, 1)
+        nameEnd += 1
+    Wend
+    If alignmentName <> "aligned" AndAlso _
+       alignmentName <> "__aligned__" Then Return 0
+    SkipCSpaces(attributeBody, nameEnd)
+    If nameEnd > Len(attributeBody) OrElse _
+       Asc(attributeBody, nameEnd) <> Asc("(") Then Return 0
+
+    Dim alignmentGroupEnd As Long = nameEnd
+    If ScanSimpleExpressionGroup( _
+        attributeBody, alignmentGroupEnd, Asc("("), Asc(")")) = 0 Then _
+        Return 0
+    If Trim(Mid(attributeBody, alignmentGroupEnd)) <> "" Then Return 0
+    Dim alignmentExpression As String = Trim(Mid( _
+        attributeBody, nameEnd + 1, alignmentGroupEnd - nameEnd - 2))
+    If EvaluateSimpleArrayBound( _
+        alignmentExpression, alignmentValue, MAX_SIMPLE_ARRAY_COUNT, -1) = 0 OrElse _
+       alignmentValue <= 0 Then Return 0
+
+    attributeEnd = attributeGroupEnd
+    Return -1
+End Function
+
 Private Function StripSimpleAlignmentSpecifiers( _
     ByVal statementText As String, _
     ByRef normalizedText As String, _
@@ -4228,6 +4370,22 @@ Private Function StripSimpleAlignmentSpecifiers( _
         ElseIf Mid(statementText, position, 2) = "//" Then
             normalizedText &= Mid(statementText, position)
             Exit While
+        ElseIf Mid(statementText, position, Len("__attribute__")) = _
+                   "__attribute__" AndAlso _
+               (position = 1 OrElse _
+                IsIdentifierPart(Asc(statementText, position - 1)) = 0) Then
+            Dim attributeEnd As Long = position
+            Dim requestedAlignment As Long
+            If ReadSimpleGnuAlignedAttribute( _
+                statementText, position, attributeEnd, _
+                requestedAlignment) <> 0 Then
+                If requestedAlignment > alignmentValue Then _
+                    alignmentValue = requestedAlignment
+                position = attributeEnd
+            Else
+                normalizedText &= Chr(currentByte)
+                position += 1
+            End If
         ElseIf Mid(statementText, position, 8) = "_Alignas" OrElse _
                Mid(statementText, position, 7) = "alignas" Then
             Dim nameLength As Long = 7

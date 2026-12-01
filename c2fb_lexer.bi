@@ -179,7 +179,42 @@ Private Sub TokenizeCDeclaration( _
             Dim literalStatus As Long = ReadCDeclarationLiteralToken( _
                 declaration, i, literalToken)
             If literalStatus > 0 Then
-                ReportError("C declaration contains an invalid or oversized literal")
+                If i = Len(declaration) AndAlso _
+                   (c = Asc(Chr(34)) OrElse c = Asc("'")) Then
+                    ' Some expression probes tokenize a type prefix that
+                    ' ends at the opening quote of its operand.
+                    AddToken(tokens(), tokenCount, Chr(c))
+                    i += 1
+                    Continue While
+                End If
+                Dim literalContext As String
+                Dim contextStart As Long = i - 31
+                If contextStart < 1 Then contextStart = 1
+                Dim contextEnd As Long = i + 31
+                If contextEnd > Len(declaration) Then _
+                    contextEnd = Len(declaration)
+                For contextPosition As Long = contextStart To contextEnd
+                    If contextPosition = i Then literalContext &= "["
+                    Dim contextByte As Long = Asc( _
+                        declaration, contextPosition)
+                    Select Case contextByte
+                    Case 9
+                        literalContext &= Chr(92) & "t"
+                    Case 10
+                        literalContext &= Chr(92) & "n"
+                    Case 13
+                        literalContext &= Chr(92) & "r"
+                    Case 32 To 126
+                        literalContext &= Chr(contextByte)
+                    Case Else
+                        literalContext &= "?"
+                    End Select
+                    If contextPosition = i Then literalContext &= "]"
+                Next
+                ReportError( _
+                    "C declaration contains an invalid or oversized literal " & _
+                    "at byte " & LTrim(Str(i)) & " of " & _
+                    LTrim(Str(Len(declaration))) & " near '" & literalContext & "'")
                 Exit Sub
             ElseIf literalStatus < 0 Then
                 AddToken(tokens(), tokenCount, literalToken)
@@ -194,6 +229,32 @@ Private Sub TokenizeCDeclaration( _
                    Mid(declaration, i, 3) = "..." Then
                 AddToken(tokens(), tokenCount, "...")
                 i += 3
+            ElseIf (c >= Asc("0") AndAlso c <= Asc("9")) OrElse _
+                   (c = Asc(".") AndAlso i < Len(declaration) AndAlso _
+                    Asc(declaration, i + 1) >= Asc("0") AndAlso _
+                    Asc(declaration, i + 1) <= Asc("9")) Then
+                ' Keep numeric initializer literals as one token. Large C tables
+                ' otherwise exhaust the declaration-token limit one digit at a time.
+                Dim numberStart As Long = i
+                i += 1
+                While i <= Len(declaration)
+                    Dim numberByte As Long = Asc(declaration, i)
+                    If IsIdentifierPart(numberByte) <> 0 OrElse _
+                       numberByte = Asc(".") Then
+                        i += 1
+                    ElseIf (numberByte = Asc("+") OrElse _
+                            numberByte = Asc("-")) AndAlso i > numberStart AndAlso _
+                           (Asc(declaration, i - 1) = Asc("e") OrElse _
+                            Asc(declaration, i - 1) = Asc("E") OrElse _
+                            Asc(declaration, i - 1) = Asc("p") OrElse _
+                            Asc(declaration, i - 1) = Asc("P")) Then
+                        i += 1
+                    Else
+                        Exit While
+                    End If
+                Wend
+                AddToken(tokens(), tokenCount, _
+                         Mid(declaration, numberStart, i - numberStart))
             Else
                 AddToken(tokens(), tokenCount, Chr(c))
                 i += 1

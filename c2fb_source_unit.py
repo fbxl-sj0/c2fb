@@ -36,6 +36,7 @@ import os
 from collections import Counter
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,10 @@ SOURCE_UNIT_SUMMARY_RE = re.compile(
 BODY_DIAGNOSTIC_REASON_RE = re.compile(
     r"^\s*'\s*c2fb body diagnostic \[([^\]\r\n]+)\]",
     re.MULTILINE,
+)
+SOURCE_UNIT_TYPE_MAP_RE = re.compile(
+    r"(?m)^\s*'\s*c2fb (tag|typedef) type map: "
+    r"([A-Za-z_][A-Za-z_0-9]*)=([A-Za-z_][A-Za-z_0-9]*)\s*$"
 )
 FREEBASIC_INCLUDE_RE = re.compile(
     r'^\s*#\s*include(?:\s+once)?\s+"([^"\r\n]+)"', re.IGNORECASE
@@ -313,6 +318,122 @@ def run_converter_phase(command, phase, output_messages, progress_callback):
             status = f"failed with exit code {result.returncode}"
         progress_callback(phase, f"{status} after {elapsed:.1f}s")
     return command_output(result, output_messages)
+
+
+def generated_type_name_maps(type_context):
+    """Read non-default C type names from the generated type context."""
+    try:
+        source = type_context.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise ValueError(
+            f"cannot read generated type context {type_context}: {error}"
+        ) from error
+
+    mappings = {}
+    conflicts = set()
+    for namespace, source_name, freebasic_name in SOURCE_UNIT_TYPE_MAP_RE.findall(source):
+        key = (namespace, source_name)
+        if key in conflicts:
+            continue
+        previous_name = mappings.get(key)
+        if previous_name is not None and previous_name != freebasic_name:
+            conflicts.add(key)
+            mappings.pop(key, None)
+            continue
+        mappings[key] = freebasic_name
+    return sorted(
+        (namespace, source_name, freebasic_name)
+        for (namespace, source_name), freebasic_name in mappings.items()
+    )
+
+
+def expand_option_response_files(options, maximum_depth=8):
+    """Expand bounded response files for option analysis without changing argv."""
+    expanded = []
+    pending = [(option, 0) for option in reversed(options)]
+    maximum_options = 32768
+    maximum_file_bytes = 1024 * 1024
+
+    while pending and len(expanded) < maximum_options:
+        option, depth = pending.pop()
+        if not option.startswith("@") or option == "@" or depth >= maximum_depth:
+            expanded.append(option)
+            continue
+
+        response_path = Path(option[1:])
+        try:
+            if not response_path.is_file() or \
+                    response_path.stat().st_size > maximum_file_bytes:
+                expanded.append(option)
+                continue
+            response_text = response_path.read_text(
+                encoding="utf-8", errors="replace")
+            response_options = shlex.split(
+                response_text, comments=True, posix=True)
+        except (OSError, RuntimeError, ValueError):
+            expanded.append(option)
+            continue
+
+        for response_option in reversed(response_options):
+            pending.append((response_option, depth + 1))
+
+    if pending:
+        expanded.extend(option for option, _ in pending[:maximum_options - len(expanded)])
+    return expanded
+
+
+def option_mapping_names(options, option_names):
+    """Return C names already covered by CName=FreeBasicName options."""
+    names = set()
+    options = expand_option_response_files(options)
+    option_names = tuple(option_names)
+    option_index = 0
+    while option_index < len(options):
+        option = options[option_index]
+        mapping_text = None
+        for option_name in option_names:
+            if option == option_name:
+                if option_index + 1 < len(options):
+                    option_index += 1
+                    mapping_text = options[option_index]
+                break
+            if option.startswith(option_name + "="):
+                mapping_text = option[len(option_name) + 1:]
+                break
+        if mapping_text is not None:
+            source_name, separator, _ = mapping_text.partition("=")
+            if separator and source_name:
+                names.add(source_name)
+        option_index += 1
+    return names
+
+
+def generated_type_name_options(type_maps, header_options, body_options):
+    """Freeze collided names in the header and bind them in body candidates."""
+    header_renames = option_mapping_names(
+        header_options, ("--rename", "--rename-tag", "--rename-typedef"))
+    header_type_maps = option_mapping_names(
+        header_options, ("--type-map",))
+    body_type_maps = option_mapping_names(body_options, ("--type-map",))
+
+    header_options_to_add = []
+    freebasic_names_by_c_name = {}
+    for namespace, source_name, freebasic_name in type_maps:
+        if source_name not in header_renames and \
+                source_name not in header_type_maps:
+            header_options_to_add.append(
+                f"--rename-{namespace}={source_name}={freebasic_name}")
+        freebasic_names_by_c_name.setdefault(source_name, set()).add(freebasic_name)
+
+    body_options_to_add = []
+    for source_name in sorted(freebasic_names_by_c_name):
+        freebasic_names = freebasic_names_by_c_name[source_name]
+        if source_name in body_type_maps or len(freebasic_names) != 1:
+            continue
+        freebasic_name = next(iter(freebasic_names))
+        body_options_to_add.append(
+            f"--type-map={source_name}={freebasic_name}")
+    return header_options_to_add, body_options_to_add
 
 
 def copy_or_link(source, target):
@@ -593,6 +714,51 @@ def ensure_type_context_include(candidate_path, type_context_name):
     candidate_path.write_text("".join(lines), encoding="utf-8")
 
 
+def reconcile_flexible_array_accessor_names(candidate_path, type_context_path):
+    """Use the accessor spelling selected when the type context was emitted."""
+    type_source = type_context_path.read_text(
+        encoding="utf-8", errors="replace"
+    )
+    accessor_pattern = re.compile(
+        r"^\s*#\s*define\s+"
+        r"([A-Za-z_][A-Za-z_0-9]*_tail_ptr_+)\s*\(",
+        re.MULTILINE,
+    )
+    defined_names = {
+        match.group(1) for match in accessor_pattern.finditer(type_source)
+    }
+    replacements = {}
+    for accessor_name in defined_names:
+        base_name = accessor_name.rstrip("_")
+        if base_name == accessor_name or base_name in defined_names:
+            continue
+        previous_name = replacements.get(base_name)
+        if previous_name is None or len(accessor_name) > len(previous_name):
+            replacements[base_name] = accessor_name
+    if not replacements:
+        return
+
+    source = candidate_path.read_text(
+        encoding="utf-8", errors="replace"
+    )
+    updated_lines = []
+    changed = False
+    for line in source.splitlines(keepends=True):
+        if line.lstrip().startswith("'"):
+            updated_lines.append(line)
+            continue
+        for base_name, accessor_name in replacements.items():
+            line, count = re.subn(
+                r"\b" + re.escape(base_name) + r"(?=\s*\()",
+                accessor_name,
+                line,
+            )
+            changed = changed or count > 0
+        updated_lines.append(line)
+    if changed:
+        candidate_path.write_text("".join(updated_lines), encoding="utf-8")
+
+
 def ensure_crt_stdio_include(candidate_path):
     """Resolve mapped C fpos_t through FreeBASIC's CRT ABI declaration."""
     source = candidate_path.read_text(encoding="utf-8", errors="replace")
@@ -838,6 +1004,28 @@ def run_source_unit(
             if not staged_type_context.is_file() or \
                staged_type_context.stat().st_size == 0:
                 raise ValueError("C2FB produced no local type context")
+            type_maps = generated_type_name_maps(staged_type_context)
+            header_type_options, body_type_options = generated_type_name_options(
+                type_maps, arguments.header_options, arguments.body_options
+            )
+            if header_type_options:
+                header_command = list(header_command)
+                option_insert_index = 4 + len(arguments.header_options)
+                header_command[option_insert_index:option_insert_index] = \
+                    header_type_options
+                header_return_code = run_converter_phase(
+                    header_command, "generic-header names", output_messages,
+                    progress_callback,
+                )
+                if header_return_code != 0:
+                    return header_return_code
+                if not staged_type_context.is_file() or \
+                   staged_type_context.stat().st_size == 0:
+                    raise ValueError("C2FB produced no local type context")
+                type_maps = generated_type_name_maps(staged_type_context)
+                _, body_type_options = generated_type_name_options(
+                    type_maps, arguments.header_options, arguments.body_options
+                )
             if ("--include-global-definitions" in arguments.body_options and
                     "--include-included-c-source-bodies" in arguments.body_options):
                 moved_callback_objects = move_callback_static_objects_to_body(
@@ -894,6 +1082,7 @@ def run_source_unit(
                 str(source),
                 str(staged_candidate),
                 *arguments.body_options,
+                *body_type_options,
                 *(
                     "--reuse-static-object=" + source_name + "=" + freebasic_name
                     for source_name, freebasic_name, _, _ in object_bindings
@@ -917,6 +1106,9 @@ def run_source_unit(
                 return body_return_code
             if not staged_candidate.is_file() or staged_candidate.stat().st_size == 0:
                 raise ValueError("C2FB produced no body candidate")
+            reconcile_flexible_array_accessor_names(
+                staged_candidate, staged_type_context
+            )
             ensure_type_context_include(staged_candidate, type_context_name)
             ensure_crt_stdio_include(staged_candidate)
 

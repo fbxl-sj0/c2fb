@@ -53,6 +53,23 @@ Private Function GenericHeaderTypeAliasIndexByFreeBasicNameInHeader( _
     Return -1
 End Function
 
+Private Function GenericHeaderTypeAliasHasForwardTargetInHeader( _
+    ByRef headerState As C2fbGenericHeaderTranslationStateModel, _
+    ByVal aliasIndex As Long _
+) As Long
+    For depth As Long = 0 To 31
+        If aliasIndex < 0 OrElse _
+           aliasIndex >= headerState.headerTypeAliasCount Then Return 0
+        With headerState.headerTypeAliases(aliasIndex)
+            If .isForward <> 0 Then Return -1
+            If .baseType = "" Then Return 0
+            aliasIndex = GenericHeaderTypeAliasIndexByFreeBasicNameInHeader( _
+                headerState, .baseType)
+        End With
+    Next
+    Return 0
+End Function
+
 Private Sub RebuildGenericHeaderTypeAliasIndex( _
     ByRef headerState As C2fbGenericHeaderTranslationStateModel _
 )

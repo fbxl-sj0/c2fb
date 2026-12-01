@@ -17,8 +17,8 @@
         - Emit scalar bitfields only when C and FreeBASIC storage extents match.
         - Preserve explicit packing directives in emitted record layouts.
         - Parse record fields into shared field-binding models.
-        - Ignore non-layout string-array attributes while rejecting attributes
-          that can change field layout.
+        - Ignore non-layout string-array and counted-by attributes while
+          rejecting attributes that can change field layout.
         - Map supported anonymous enum members to the target C int field layout.
         - Preserve anonymous and named inline struct/union members in record output.
         - Replace trailing byte-tail arrays with pointer accessor macros.
@@ -974,6 +974,24 @@ Private Function GenericFieldHasUnsupportedAttribute(ByVal declaration As String
                     Case "(", ")", ",", "nonstring", "__nonstring__"
                         ' GCC uses nonstring only for diagnostics; it does not
                         ' change the field's storage or ABI layout.
+                    Case "counted_by", "__counted_by__"
+                        If attributeIndex + 3 >= attributeTokenCount OrElse _
+                           LCase(attributeTokens(attributeIndex + 1)) <> "(" OrElse _
+                           LCase(attributeTokens(attributeIndex + 3)) <> ")" Then _
+                            Return -1
+                        Dim countFieldName As String = _
+                            attributeTokens(attributeIndex + 2)
+                        If countFieldName = "" OrElse _
+                           IsIdentifierStart(Asc(countFieldName, 1)) = 0 Then _
+                            Return -1
+                        For countFieldPosition As Long = 2 To Len(countFieldName)
+                            If IsIdentifierPart( _
+                                Asc(countFieldName, countFieldPosition)) = 0 Then _
+                                Return -1
+                        Next
+                        ' The counted_by field name is diagnostic metadata. It
+                        ' does not add storage or change this record's layout.
+                        attributeIndex += 3
                     Case Else
                         Return -1
                     End Select
@@ -1006,7 +1024,8 @@ Declare Function TranslateGenericRecordFieldWithTokens( _
     ByRef commonType As String, ByRef commonTypeTokenCount As Long, _
     ByVal firstDeclarator As Long, _
     ByVal ownerTag As String, ByVal ownerAlias As String, _
-    ByRef recordField As GenericRecordField _
+    ByRef recordField As GenericRecordField, _
+    ByVal allowFlexibleRecordValue As Long = 0 _
 ) As Long
 
 Private Function TranslateGenericRecordField( _
@@ -1014,7 +1033,8 @@ Private Function TranslateGenericRecordField( _
     ByRef catalog As C2fbProjectCatalog, _
     ByVal sourceDeclarator As String, ByRef commonType As String, _
     ByVal firstDeclarator As Long, ByVal ownerTag As String, _
-    ByVal ownerAlias As String, ByRef recordField As GenericRecordField _
+    ByVal ownerAlias As String, ByRef recordField As GenericRecordField, _
+    ByVal allowFlexibleRecordValue As Long = 0 _
 ) As Long
     If GenericFieldHasUnsupportedAttribute(sourceDeclarator) <> 0 Then Return 0
     Dim declaration As String = StripCFunctionAttributes(sourceDeclarator)
@@ -1026,7 +1046,8 @@ Private Function TranslateGenericRecordField( _
     Dim commonTypeTokenCount As Long = 0
     Return TranslateGenericRecordFieldWithTokens( _
         translation, catalog, sourceDeclarator, declaration, tokens(), tokenCount, _
-        commonType, commonTypeTokenCount, firstDeclarator, ownerTag, ownerAlias, recordField)
+        commonType, commonTypeTokenCount, firstDeclarator, ownerTag, ownerAlias, _
+        recordField, allowFlexibleRecordValue)
 End Function
 
 Private Function GenericPreprocessorTypeWidthInBits( _
@@ -1141,7 +1162,8 @@ Private Function TranslateGenericRecordFieldWithTokens( _
     ByRef commonType As String, ByRef commonTypeTokenCount As Long, _
     ByVal firstDeclarator As Long, _
     ByVal ownerTag As String, ByVal ownerAlias As String, _
-    ByRef recordField As GenericRecordField _
+            ByRef recordField As GenericRecordField, _
+            ByVal allowFlexibleRecordValue As Long = 0 _
 ) As Long
     If GenericFieldHasUnsupportedAttribute(sourceDeclarator) <> 0 Then Return 0
     If tokenCount < 2 OrElse tokenCount >= MAX_TYPE_WORDS Then Return 0
@@ -1577,7 +1599,9 @@ Private Function TranslateGenericRecordFieldWithTokens( _
             Dim resolvedValueFieldType As C2fbResolvedTypeModel
             ResolveC2fbTypeModel(translation, catalog, _
                 baseTokens(), 0, baseTokenCount - 1, resolvedValueFieldType, _
-                C2FB_POINTER_MAPPING_OPAQUE, C2FB_TYPE_MAPPING_GENERIC_HEADER)
+                C2FB_POINTER_MAPPING_OPAQUE, C2FB_TYPE_MAPPING_GENERIC_HEADER, _
+                C2FB_TYPE_RECOGNITION_ALLOW_FALLBACK, 0, _
+                allowFlexibleRecordValue)
             If resolvedValueFieldType.status <> C2FB_TYPE_RESOLUTION_RESOLVED Then Return 0
             recordField.fieldType = GenericRecordValueFieldType( _
                 resolvedValueFieldType)
@@ -1967,8 +1991,8 @@ Private Function AppendGenericZeroLengthArrayNote( _
     End If
     If fieldCount > 0 Then
         Dim precedingField As GenericRecordField = fields(fieldCount - 1)
-        If precedingField.itemKind <> C2FB_RECORD_BINDING_ITEM_FIELD OrElse _
-           precedingField.isBitField <> 0 Then Return 0
+        If precedingField.itemKind <> C2FB_RECORD_BINDING_ITEM_FIELD Then _
+            Return 0
         zeroArrayField.zeroArrayPreviousFieldName = precedingField.name
         zeroArrayField.zeroArrayPreviousArrayCount = precedingField.arrayCount
     End If
@@ -2001,7 +2025,8 @@ Private Function AppendGenericRecordSimpleFields( _
         Dim recordField As GenericRecordField
         If TranslateGenericRecordField( _
             translation, catalog, parts(partIndex), commonType, _
-            CInt(partIndex = 0), ownerTag, ownerAlias, recordField) = 0 Then _
+            CInt(partIndex = 0), ownerTag, ownerAlias, recordField, _
+            CInt(parentIsUnion <> 0) * -1) = 0 Then _
             Return 0
         If recordField.isZeroLengthArray <> 0 Then
             If isLastStatement = 0 OrElse partIndex <> partCount - 1 OrElse _
@@ -2029,7 +2054,8 @@ Declare Function AppendGenericNamedAggregateField( _
     ByRef recordPlan As C2fbGenericRecordPlanModel, _
     outputNames() As String, ByRef outputNameCount As Long, _
     fields() As GenericRecordField, ByRef fieldCount As Long, _
-    ByRef fieldNameIndex As C2fbStringIndexMapModel _
+    ByRef fieldNameIndex As C2fbStringIndexMapModel, _
+    ByVal parentIsUnion As Long = 0 _
 ) As Long
 
 Private Function ParseGenericRecordNestedFields( _
@@ -2062,7 +2088,7 @@ Private Function ParseGenericRecordNestedFields( _
                     childFieldDeclarators, _
                     ownerTag, ownerAlias, nestingDepth + 1, recordPlan, _
                     outputNames(), outputNameCount, fields(), fieldCount, _
-                    fieldNameIndex) = 0 Then _
+                    fieldNameIndex, parentIsUnion) = 0 Then _
                     Return 0
                 Continue For
             End If
@@ -2475,7 +2501,8 @@ Private Function AppendGenericNamedAggregateField( _
     ByRef recordPlan As C2fbGenericRecordPlanModel, _
     outputNames() As String, ByRef outputNameCount As Long, _
     fields() As GenericRecordField, ByRef fieldCount As Long, _
-    ByRef fieldNameIndex As C2fbStringIndexMapModel _
+    ByRef fieldNameIndex As C2fbStringIndexMapModel, _
+    ByVal parentIsUnion As Long = 0 _
 ) As Long
     If nestingDepth > MAX_GENERIC_RECORD_NESTING Then Return 0
     If recordPlan.nestedBindingSequence >= MAX_FUNCTIONS Then _
@@ -2630,7 +2657,8 @@ Private Function AppendGenericNamedAggregateField( _
         Dim nestedField As GenericRecordField
         If TranslateGenericRecordField( _
             translation, catalog, sourceDeclarator, _
-            commonType, 0, ownerTag, ownerAlias, nestedField) = 0 Then
+            commonType, 0, ownerTag, ownerAlias, nestedField, _
+            CInt(parentIsUnion <> 0) * -1) = 0 Then
             RemoveGenericHeaderTypeAliasInHeader( _
                 translation.genericC.header, helperName)
             Return 0
@@ -2677,7 +2705,8 @@ Private Function ParseGenericRecordFields( _
                         translation, catalog, aggregateBody, aggregateIsUnion, _
                         aggregateFieldDeclarators, ownerTag, ownerAlias, 1, recordPlan, _
                         outputNames(), outputNameCount, fields(), fieldCount, _
-                        fieldNameIndex) = 0 Then _
+                        fieldNameIndex, _
+                        CInt(declaration.recordKind = C2FB_RECORD_UNION) * -1) = 0 Then _
                         Return 0
                     Continue For
                 End If
@@ -2754,11 +2783,13 @@ Private Function ParseGenericRecordFields( _
                         translation, catalog, parts(partIndex), _
                         StripCFunctionAttributes(itemDeclaration), itemTokens(), _
                         itemTokenCount, commonType, commonTypeTokenCount, _
-                        CInt(partIndex = 0), ownerTag, ownerAlias, recordField)
+                        CInt(partIndex = 0), ownerTag, ownerAlias, recordField, _
+                        CInt(declaration.recordKind = C2FB_RECORD_UNION) * -1)
                 Else
                     translated = TranslateGenericRecordField( _
                         translation, catalog, parts(partIndex), commonType, _
-                        CInt(partIndex = 0), ownerTag, ownerAlias, recordField)
+                        CInt(partIndex = 0), ownerTag, ownerAlias, recordField, _
+                        CInt(declaration.recordKind = C2FB_RECORD_UNION) * -1)
                 End If
                 If translated = 0 Then
                     recordPlan.unsupportedFieldName = recordField.name

@@ -25,6 +25,11 @@ import subprocess
 import sys
 import tempfile
 
+# Direct invocation puts tests/ on the module path. The checkout locator
+# lives with the other converter tools one directory above it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from c2fb_sqlite_paths import default_sqlite_source
+
 
 def run(command, **options):
     result = subprocess.run(command, capture_output=True, text=True, **options)
@@ -336,6 +341,55 @@ def check_body_candidate_skip_summary(converter, work):
     assert "c2fb skipped c2fbSummaryUnsupported:" in generated, generated
     assert "c2fb skipped c2fbSummaryDuplicate: multiple source definitions" \
         in generated, generated
+
+
+def check_generic_body_include_source_origin(converter, fbc, work):
+    # Generated C files can retain function origins from a template input.
+    source = work / "source-origin.c"
+    source.write_text(
+        '#line 1 "generated.in"\n'
+        "int c2fbGeneratedGlobal = 9;\n"
+        "int c2fbGeneratedOrigin(int value) {\n"
+        "    return value + c2fbGeneratedGlobal + 4;\n"
+        "}\n"
+        f'#line 1 "{source.as_posix()}"\n'
+        "int c2fbRootOrigin(int value) { return value + 5; }\n"
+    )
+    default_candidate = work / "source-origin-default.bas"
+    default_summary = run([
+        converter, "translate-simple-generic-c", str(source),
+        str(default_candidate), "cc", "--include-global-definitions",
+    ])
+    assert (
+        "translated 1 simple functions; skipped 0" in default_summary
+    ), default_summary
+    default_generated = default_candidate.read_text()
+    assert "c2fbGeneratedOrigin" not in default_generated, default_generated
+    assert "c2fbRootOrigin" in default_generated, default_generated
+
+    included_candidate = work / "source-origin-included.bas"
+    included_summary = run([
+        converter, "translate-simple-generic-c", str(source),
+        str(included_candidate), "cc", "--include-global-definitions",
+        "--include-source-body=*generated.in",
+    ])
+    assert (
+        "translated 2 simple functions; skipped 0" in included_summary
+    ), included_summary
+    included_generated = included_candidate.read_text()
+    assert "c2fbGeneratedOrigin" in included_generated, included_generated
+    assert "c2fbGeneratedGlobal" in included_generated, included_generated
+    assert "c2fbRootOrigin" in included_generated, included_generated
+
+    wrapper = work / "source-origin-check.bas"
+    wrapper.write_text(
+        f'#include once "{included_candidate.as_posix()}"\n'
+        "If c2fbGeneratedOrigin(3) <> 16 Then End 1\n"
+        "If c2fbRootOrigin(3) <> 8 Then End 2\n"
+    )
+    executable = work / "source-origin-check"
+    run(fbc + ["-w", "all", str(wrapper), "-x", str(executable)], cwd=work)
+    run([str(executable)], cwd=work)
 
 
 def check_generic_body_long_boolean_chains(converter, fbc, work):
@@ -916,6 +970,76 @@ def check_generic_header_nonstring_field_attribute(converter, fbc, cc, work):
         "If c2fbCheckNonstringProbe(@value) <> 0 Then End 2\n"
     )
     executable = work / "check-nonstring-record-fields"
+    run(fbc + ["-w", "all", "-i", str(work), str(wrapper),
+               str(reference_object), "-x", str(executable)], cwd=work)
+    run([str(executable)], cwd=work)
+
+
+def check_generic_header_counted_by_field_attribute(converter, fbc, cc, work):
+    header = work / "counted-by-record-fields.h"
+    output = work / "counted-by-record-fields.bi"
+    header.write_text(
+        "struct c2fbCountedByProbe {\n"
+        "    unsigned int length;\n"
+        "    unsigned char data[] "
+        "__attribute__((__counted_by__(length)));\n"
+        "};\n"
+    )
+    summary = run([converter, "generic-header", str(header), str(output), "cc"])
+    assert "emitted 1 record layouts" in summary and "skipped 0" in summary, summary
+
+    generated = output.read_text()
+    assert "length As ULong" in generated, generated
+    assert "trailing C byte array omitted" in generated, generated
+    tail_accessor = re.search(
+        r"^#define (c2fb_c2fbCountedByProbe_data_tail_ptr_*)\(",
+        generated,
+        re.M,
+    )
+    assert tail_accessor, generated
+
+    reference = work / "counted-by-record-reference.c"
+    reference.write_text(
+        '#include "counted-by-record-fields.h"\n'
+        "#include <stddef.h>\n"
+        "unsigned long c2fbCountedByProbeSize(void) {\n"
+        "    return sizeof(struct c2fbCountedByProbe);\n"
+        "}\n"
+        "unsigned long c2fbCountedByProbeOffset(void) {\n"
+        "    return offsetof(struct c2fbCountedByProbe, data);\n"
+        "}\n"
+        "int c2fbCountedByProbeCheck(const struct c2fbCountedByProbe *value) {\n"
+        "    return value->data[0] != 0x5a;\n"
+        "}\n"
+    )
+    reference_object = work / "counted-by-record-reference.o"
+    run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-c", str(reference),
+              "-o", str(reference_object)], cwd=work)
+
+    wrapper = work / "check-counted-by-record-fields.bas"
+    wrapper.write_text(
+        f'#include once "{output.name}"\n'
+        'Declare Function c2fbCountedByProbeSize CDecl '
+        'Alias "c2fbCountedByProbeSize" () As CULong\n'
+        'Declare Function c2fbCountedByProbeOffset CDecl '
+        'Alias "c2fbCountedByProbeOffset" () As CULong\n'
+        'Declare Function c2fbCountedByProbeCheck CDecl '
+        'Alias "c2fbCountedByProbeCheck" '
+        '(ByVal value As c2fb_c2fbCountedByProbe Ptr) As Long\n'
+        "Dim storage(0 To 7) As UByte\n"
+        "Dim layout As c2fb_c2fbCountedByProbe\n"
+        "Dim value As c2fb_c2fbCountedByProbe Ptr = "
+        "Cast(c2fb_c2fbCountedByProbe Ptr, @storage(0))\n"
+        "Dim tail As UByte Ptr = "
+        f"{tail_accessor.group(1)}(value)\n"
+        "If c2fbCountedByProbeSize() <> 4 Then End 1\n"
+        "If SizeOf(layout) <> c2fbCountedByProbeSize() Then End 2\n"
+        "If Cast(Any Ptr, tail) <> Cast(UByte Ptr, @storage(0)) + "
+        "c2fbCountedByProbeOffset() Then End 3\n"
+        "tail[0] = &h5A\n"
+        "If c2fbCountedByProbeCheck(value) <> 0 Then End 4\n"
+    )
+    executable = work / "check-counted-by-record-fields"
     run(fbc + ["-w", "all", "-i", str(work), str(wrapper),
                str(reference_object), "-x", str(executable)], cwd=work)
     run([str(executable)], cwd=work)
@@ -6301,7 +6425,290 @@ def check_generic_body_source_unit_flexible_byte_array_access(
         "If payload[1] <> &H5A Then End 5\n"
     )
     executable = source_directory / "check_packet_payload"
-    run(fbc + ["-w", "all", str(wrapper), str(candidate_object),
+    run(fbc + ["-w", "all", str(wrapper), str(reference_object), "-x",
+               str(executable)],
+        cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
+
+
+def check_generic_body_source_unit_flexible_byte_array_after_bitfield(
+    converter, fbc, cc, work
+):
+    # The packed tail starts after the final bitfield's storage unit.
+    source_directory = work / "generic-body-flexible-byte-array-after-bitfield"
+    source_directory.mkdir()
+    source = source_directory / "packet.c"
+    source.write_text(
+        "#include <stddef.h>\n"
+        "#pragma pack(push, 1)\n"
+        "typedef struct PacketBits {\n"
+        "    unsigned char code;\n"
+        "    unsigned short codepage : 15;\n"
+        "    unsigned short is_tu : 1;\n"
+        "    unsigned char payload[];\n"
+        "} PacketBits;\n"
+        "#pragma pack(pop)\n"
+        "unsigned char *c2fbGetPackedPayload(PacketBits *packet) {\n"
+        "    return packet->payload;\n"
+        "}\n"
+        "unsigned int c2fbGetPackedPayloadOffset(void) {\n"
+        "    return (unsigned int)offsetof(PacketBits, payload);\n"
+        "}\n"
+        "int c2fbWritePackedPayload(PacketBits *packet, int value) {\n"
+        "    packet->payload[1] = (unsigned char)value;\n"
+        "    return packet->payload[1];\n"
+        "}\n"
+    )
+    candidate = source_directory / "packet_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 3 simple functions; skipped 0" in summary, summary
+    type_context = candidate.with_name("packet_candidates_types.bi")
+    type_text = type_context.read_text()
+    generated = candidate.read_text()
+    tail_accessor = re.search(
+        r"^#define (c2fb_PacketBits_payload_tail_ptr_*)\(", type_text, re.M
+    )
+    assert tail_accessor, type_text
+    assert f"{tail_accessor.group(1)}(arg0)" in generated, generated
+
+    reference = source_directory / "reference.c"
+    reference.write_text(
+        "#include <stddef.h>\n"
+        "#pragma pack(push, 1)\n"
+        "typedef struct PacketBits {\n"
+        "    unsigned char code;\n"
+        "    unsigned short codepage : 15;\n"
+        "    unsigned short is_tu : 1;\n"
+        "    unsigned char payload[];\n"
+        "} PacketBits;\n"
+        "#pragma pack(pop)\n"
+        "unsigned int c2fbReferencePackedPayloadOffset(void) {\n"
+        "    return (unsigned int)offsetof(PacketBits, payload);\n"
+        "}\n"
+    )
+    reference_object = source_directory / "reference.o"
+    run(cc + ["-std=c99", "-Wall", "-Wextra", "-Werror", "-c",
+              str(reference), "-o", str(reference_object)],
+        cwd=source_directory)
+    candidate_object = source_directory / "candidate.o"
+    run(fbc + ["-w", "all", "-c", str(candidate), "-o",
+               str(candidate_object)], cwd=source_directory)
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text(
+        '#include once "packet_candidates_types.bi"\n'
+        '#include once "packet_candidates.bas"\n'
+        'Declare Function c2fbReferencePackedPayloadOffset CDecl '
+        'Alias "c2fbReferencePackedPayloadOffset" () As UInteger\n'
+        "Dim packet As c2fb_PacketBits\n"
+        "Dim payload As UByte Ptr = c2fbGetPackedPayload(@packet)\n"
+        "Dim cOffset As UInteger = c2fbReferencePackedPayloadOffset()\n"
+        "If cOffset <> SizeOf(packet) Then End 1\n"
+        "If c2fbGetPackedPayloadOffset() <> cOffset Then End 2\n"
+        "If payload <> Cast(UByte Ptr, @packet) + cOffset Then End 3\n"
+        "If c2fbWritePackedPayload(@packet, &h5A) <> &h5A Then End 4\n"
+        "If payload[1] <> &h5A Then End 5\n"
+    )
+    executable = source_directory / "check"
+    run(fbc + ["-w", "all", str(wrapper), str(reference_object), "-x",
+               str(executable)],
+        cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
+
+
+def check_generic_body_source_unit_union_flexible_record_member(
+    converter, fbc, cc, work
+):
+    # A union whose fixed member dominates a flexible-record member has a
+    # stable C layout even when the flexible member needs tail storage.
+    source_directory = work / "generic-body-union-flexible-record-member"
+    source_directory.mkdir()
+    header = source_directory / "flex_union.h"
+    header.write_text(
+        "typedef unsigned short FlexWord;\n"
+        "typedef struct FlexText { unsigned short length; "
+        "FlexWord data[]; } FlexText;\n"
+        "typedef struct FlexPoint { double value[3]; } FlexPoint;\n"
+        "typedef union FlexValue { FlexText text; FlexPoint point; } FlexValue;\n"
+        "typedef struct FlexPacket { unsigned char code; FlexValue value; } "
+        "FlexPacket;\n"
+    )
+    source = source_directory / "flex_union.c"
+    source.write_text(
+        '#include "flex_union.h"\n'
+        "FlexWord *c2fbUnionFlexTail(FlexPacket *packet) {\n"
+        "    return packet->value.text.data;\n"
+        "}\n"
+        "int c2fbWriteUnionFlexTail(FlexPacket *packet, int value) {\n"
+        "    packet->value.text.data[1] = (FlexWord)value;\n"
+        "    return packet->value.text.data[1];\n"
+        "}\n"
+    )
+    candidate = source_directory / "flex_union_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types",
+        f"--header-compiler-option=-I{source_directory}",
+        f"--body-compiler-option=-I{source_directory}",
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+    type_context = candidate.with_name("flex_union_candidates_types.bi")
+    type_text = type_context.read_text()
+    generated = candidate.read_text()
+    assert "c2fb_FlexValue" in type_text, type_text
+    assert "c2fb_FlexPacket" in type_text, type_text
+    tail_accessor = re.search(
+        r"^#define (c2fb_FlexText_data_tail_ptr_*)\(", type_text, re.M
+    )
+    assert tail_accessor, type_text
+    assert tail_accessor.group(1) in generated, generated
+
+    reference = source_directory / "reference.c"
+    reference.write_text(
+        '#include <stddef.h>\n'
+        '#include "flex_union.h"\n'
+        "unsigned long c2fbReferenceFlexPacketSize(void) {\n"
+        "    return sizeof(FlexPacket);\n"
+        "}\n"
+        "unsigned long c2fbReferenceFlexTailOffset(void) {\n"
+        "    return offsetof(FlexPacket, value) + "
+        "offsetof(FlexText, data);\n"
+        "}\n"
+    )
+    reference_object = source_directory / "reference.o"
+    run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-c",
+              str(reference), "-o", str(reference_object)],
+        cwd=source_directory)
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text(
+        '#include once "flex_union_candidates.bas"\n'
+        'Declare Function c2fbReferenceFlexPacketSize CDecl '
+        'Alias "c2fbReferenceFlexPacketSize" () As CULong\n'
+        'Declare Function c2fbReferenceFlexTailOffset CDecl '
+        'Alias "c2fbReferenceFlexTailOffset" () As CULong\n'
+        "Dim packet As c2fb_FlexPacket\n"
+        "Dim tail As UShort Ptr = c2fbUnionFlexTail(@packet)\n"
+        "If SizeOf(packet) <> c2fbReferenceFlexPacketSize() Then End 1\n"
+        "If Cast(Any Ptr, tail) <> Cast(UByte Ptr, @packet) + "
+        "c2fbReferenceFlexTailOffset() Then End 2\n"
+        "If c2fbWriteUnionFlexTail(@packet, &h5A3C) <> &h5A3C Then End 3\n"
+        "If tail[1] <> &h5A3C Then End 4\n"
+    )
+    executable = source_directory / "check"
+    run(fbc + ["-w", "all", str(wrapper), str(reference_object), "-x",
+               str(executable)], cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
+
+
+def check_generic_body_source_unit_nested_flexible_array_attribute(
+    converter, fbc, cc, work
+):
+    source_directory = work / "generic-body-nested-flexible-array-attribute"
+    source_directory.mkdir()
+    header = source_directory / "eed_probe.h"
+    header.write_text(
+        "#pragma pack(push, 1)\n"
+        "typedef struct EedProbe {\n"
+        "    unsigned char code;\n"
+        "    union eed_data_t {\n"
+        "        struct {\n"
+        "            unsigned short length;\n"
+        "            unsigned short codepage : 15;\n"
+        "            unsigned short is_tu : 1;\n"
+        "            char string[] "
+        "__attribute__((__counted_by__(length)));\n"
+        "        } eed_0;\n"
+        "        struct { double point[3]; } eed_10;\n"
+        "    } u;\n"
+        "} EedProbe;\n"
+        "#pragma pack(pop)\n"
+    )
+    source = source_directory / "eed_probe.c"
+    source.write_text(
+        "#include <string.h>\n"
+        '#include "eed_probe.h"\n'
+        "char *c2fbEedProbeString(EedProbe *value) {\n"
+        "    return value->u.eed_0.string;\n"
+        "}\n"
+        "void c2fbEedProbeCopy(EedProbe *value, const char *source, "
+        "unsigned long length) {\n"
+        "    memcpy(&value->u.eed_0.string, source, "
+        "(length + 1) & 0xffff);\n"
+        "}\n"
+    )
+    candidate = source_directory / "eed_probe_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types",
+        f"--header-compiler-option=-I{source_directory}",
+        f"--body-compiler-option=-I{source_directory}",
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+    type_context = candidate.with_name("eed_probe_candidates_types.bi")
+    type_text = type_context.read_text()
+    generated = candidate.read_text()
+    tail_accessor = re.search(
+        r"^#define (c2fb__c2fb_inline_[A-Za-z0-9_]*_string_tail_ptr)\(",
+        type_text,
+        re.M,
+    )
+    assert tail_accessor, type_text
+    assert tail_accessor.group(1) in generated, generated
+
+    reference = source_directory / "reference.c"
+    reference.write_text(
+        '#include <stddef.h>\n'
+        '#include "eed_probe.h"\n'
+        "unsigned long c2fbReferenceEedProbeSize(void) {\n"
+        "    return sizeof(EedProbe);\n"
+        "}\n"
+        "unsigned long c2fbReferenceEedProbeStringOffset(void) {\n"
+        "    return offsetof(EedProbe, u.eed_0.string);\n"
+        "}\n"
+        "int c2fbReferenceEedProbeCheck(const EedProbe *value) {\n"
+        "    return value->u.eed_0.string[0] != 0x5a;\n"
+        "}\n"
+    )
+    reference_object = source_directory / "reference.o"
+    run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-c", str(reference),
+              "-o", str(reference_object)], cwd=source_directory)
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text(
+        '#include once "eed_probe_candidates.bas"\n'
+        'Declare Function c2fbReferenceEedProbeSize CDecl '
+        'Alias "c2fbReferenceEedProbeSize" () As CULong\n'
+        'Declare Function c2fbReferenceEedProbeStringOffset CDecl '
+        'Alias "c2fbReferenceEedProbeStringOffset" () As CULong\n'
+        'Declare Function c2fbReferenceEedProbeCheck CDecl '
+        'Alias "c2fbReferenceEedProbeCheck" '
+        '(ByVal value As c2fb_EedProbe Ptr) As Long\n'
+        "Dim storage(0 To 31) As UByte\n"
+        "Dim layout As c2fb_EedProbe\n"
+        "Dim value As c2fb_EedProbe Ptr = "
+        "Cast(c2fb_EedProbe Ptr, @storage(0))\n"
+        "Dim tail As UByte Ptr = CPtr(UByte Ptr, c2fbEedProbeString(value))\n"
+        "If SizeOf(layout) <> c2fbReferenceEedProbeSize() Then End 1\n"
+        "If Cast(Any Ptr, tail) <> Cast(UByte Ptr, @storage(0)) + "
+        "c2fbReferenceEedProbeStringOffset() Then End 2\n"
+        "Dim copySource As ZString * 4 = !\"abc\"\n"
+        "c2fbEedProbeCopy(value, StrPtr(copySource), 3)\n"
+        "If tail[0] <> Asc(\"a\") OrElse tail[1] <> Asc(\"b\") "
+        "OrElse tail[2] <> Asc(\"c\") OrElse tail[3] <> 0 Then End 4\n"
+        "tail[0] = &h5A\n"
+        "If c2fbReferenceEedProbeCheck(value) <> 0 Then End 3\n"
+    )
+    executable = source_directory / "check"
+    run(fbc + ["-w", "all", "-i", str(source_directory), str(wrapper),
                str(reference_object), "-x", str(executable)],
         cwd=source_directory)
     run([str(executable)], cwd=source_directory)
@@ -6318,6 +6725,7 @@ def check_generic_body_source_unit_nonbyte_flexible_record_array(
         "#include <stdint.h>\n"
         "typedef struct Item { uint32_t value; } Item;\n"
         "typedef struct Flex { uint32_t count; Item items[]; } Flex;\n"
+        "typedef unsigned long Flex_items_tail_ptr;\n"
     )
     source = source_directory / "flex.c"
     source.write_text(
@@ -6345,8 +6753,14 @@ def check_generic_body_source_unit_nonbyte_flexible_record_array(
     assert "synthetic flexible-array element preserves tail alignment" \
         in type_context, type_context
     generated = candidate.read_text()
-    assert "c2fb_Flex_items_tail_ptr" in generated, generated
-    assert "Cast(c2fb_size_t, c2fb_Flex_items_tail_ptr(" in generated, generated
+    tail_accessor_match = re.search(
+        r"^#define (c2fb_Flex_items_tail_ptr_+)\(", type_context, re.M
+    )
+    assert tail_accessor_match, type_context
+    tail_accessor_name = tail_accessor_match.group(1)
+    assert f"{tail_accessor_name}(arg0)" in generated, generated
+    assert f"Cast(c2fb_size_t, {tail_accessor_name}(" in generated, generated
+    assert "c2fb_Flex_items_tail_ptr(arg0)" not in generated, generated
     assert "c2fb skipped c2fbFlexSize" in generated, generated
 
     support = source_directory / "support.c"
@@ -7596,15 +8010,16 @@ def check_generic_body_source_unit_type_keyword_field(
     source_directory.mkdir()
     source = source_directory / "type_field.c"
     source.write_text(
-        "typedef struct TypeField { int type; int new; int new_; int and; int value; int unicode; } TypeField;\n"
-        "int c2fbUpdateTypeField(TypeField *field, int type, int new, int new_, int and, int value, int unicode) {\n"
+        "typedef struct TypeField { int type; int new; int new_; int and; int data; int value; int unicode; } TypeField;\n"
+        "int c2fbUpdateTypeField(TypeField *field, int type, int new, int new_, int and, int data_value, int value, int unicode) {\n"
         "    field->type = type;\n"
         "    field->new = new;\n"
         "    field->new_ = new_;\n"
         "    field->and = and;\n"
+        "    field->data = data_value;\n"
         "    field->value = value;\n"
         "    field->unicode = unicode;\n"
-        "    return field->type + field->new + field->new_ + field->and + field->value + field->unicode;\n"
+        "    return field->type + field->new + field->new_ + field->and + field->data + field->value + field->unicode;\n"
         "}\n"
     )
     candidate = source_directory / "type_field_candidates.bas"
@@ -7616,7 +8031,7 @@ def check_generic_body_source_unit_type_keyword_field(
     assert "translated 1 simple functions; skipped 0" in summary, summary
     type_context = candidate.with_name(
         candidate.stem + "_types.bi").read_text()
-    for field_name in ("type", "new_", "new__", "and_", "unicode_"):
+    for field_name in ("type", "new_", "new__", "and_", "data_", "unicode_"):
         assert re.search(
             rf"^[ \t]+{re.escape(field_name)} As Long$", type_context, re.M
         ), type_context
@@ -7635,6 +8050,7 @@ def check_generic_body_source_unit_type_keyword_field(
         _fields_ = [
             ("type", ctypes.c_int), ("new", ctypes.c_int),
             ("new_", ctypes.c_int), ("and", ctypes.c_int),
+            ("data", ctypes.c_int),
             ("value", ctypes.c_int), ("unicode", ctypes.c_int),
         ]
 
@@ -7644,21 +8060,554 @@ def check_generic_body_source_unit_type_keyword_field(
         library.c2fbUpdateTypeField.argtypes = [
             ctypes.POINTER(TypeField), ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int,
         ]
         library.c2fbUpdateTypeField.restype = ctypes.c_int
-    for values in ((-7, 13, 17, 5, 29, 31), (0, -2, 6, 7, -11, 4),
-                   (29, 29, 3, -3, 0, -19)):
-        reference_field = TypeField(1, 2, 3, 4, 5, 6)
-        converted_field = TypeField(1, 2, 3, 4, 5, 6)
+    for values in ((-7, 13, 17, 5, 11, 29, 31),
+                   (0, -2, 6, 7, 3, -11, 4),
+                   (29, 29, 3, -3, 5, 0, -19)):
+        reference_field = TypeField(1, 2, 3, 4, 5, 6, 7)
+        converted_field = TypeField(1, 2, 3, 4, 5, 6, 7)
         reference_result = reference.c2fbUpdateTypeField(
             ctypes.byref(reference_field), *values)
         converted_result = converted.c2fbUpdateTypeField(
             ctypes.byref(converted_field), *values)
         assert reference_result == converted_result == sum(values)
-        field_names = ("type", "new", "new_", "and", "value", "unicode")
+        field_names = ("type", "new", "new_", "and", "data", "value", "unicode")
         assert [getattr(reference_field, name) for name in field_names] == \
             [getattr(converted_field, name) for name in field_names] == \
             list(values)
+
+
+def check_generic_body_source_unit_type_name_collision(
+    converter, fbc, cc, work
+):
+    # C distinguishes Foo from foo, while FreeBASIC needs a unique spelling.
+    source_directory = work / "generic-body-source-unit-type-name-collision"
+    source_directory.mkdir()
+    header = source_directory / "records.h"
+    header.write_text(
+        "typedef struct _Foo { int first; } Foo;\n"
+        "typedef struct _foo { int second; } foo;\n"
+    )
+    source = source_directory / "read_lower.c"
+    source.write_text(
+        '#include "records.h"\n'
+        "int c2fbReadLower(foo *value) { return value->second; }\n"
+    )
+    candidate = source_directory / "read_lower_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types",
+        "--header-compiler-option=-I" + str(source_directory),
+        "--body-compiler-option=-I" + str(source_directory),
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+    type_context = candidate.with_name(
+        candidate.stem + "_types.bi").read_text()
+    assert "Type c2fb_foo_ As" in type_context, type_context
+    assert "second As Long" in type_context, type_context
+    assert "c2fb_foo_ Ptr" in candidate.read_text()
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-I", str(source_directory), "-o", str(reference_path)],
+        cwd=source_directory)
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "read_lower_candidates.bas"\n')
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(wrapper), "-x", str(converted_path)],
+        cwd=source_directory)
+
+    class LowerValue(ctypes.Structure):
+        _fields_ = [("second", ctypes.c_int)]
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        library.c2fbReadLower.argtypes = [ctypes.POINTER(LowerValue)]
+        library.c2fbReadLower.restype = ctypes.c_int
+    for value in (-17, 0, 42):
+        reference_value = LowerValue(value)
+        converted_value = LowerValue(value)
+        assert reference.c2fbReadLower(ctypes.byref(reference_value)) == \
+            converted.c2fbReadLower(ctypes.byref(converted_value)) == value
+
+
+def check_generic_body_source_unit_response_file_renames(
+    converter, fbc, cc, work
+):
+    # Source-unit map discovery must honor the same response-file options as c2fb.
+    source_directory = work / "generic-body-source-unit-response-file-renames"
+    source_directory.mkdir()
+    header = source_directory / "records.h"
+    header.write_text("typedef struct Foo { int value; } Foo;\n")
+    source = source_directory / "read_value.c"
+    source.write_text(
+        '#include "records.h"\n'
+        "int c2fbReadMappedFoo(Foo *value) { return value->value; }\n"
+    )
+    profile = source_directory / "header.rsp"
+    profile.write_text("--rename-typedef=Foo=CustomFoo\n")
+    candidate = source_directory / "read_value_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types", "--header-option=@" + str(profile),
+        "--header-compiler-option=-I" + str(source_directory),
+        "--body-compiler-option=-I" + str(source_directory),
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+    type_context = candidate.with_name(
+        candidate.stem + "_types.bi").read_text()
+    generated = candidate.read_text()
+    assert "Type CustomFoo" in type_context, type_context
+    assert "CustomFoo Ptr" in generated, generated
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-I", str(source_directory), "-o", str(reference_path)],
+        cwd=source_directory)
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "read_value_candidates.bas"\n')
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(wrapper), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    class Foo(ctypes.Structure):
+        _fields_ = [("value", ctypes.c_int)]
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        library.c2fbReadMappedFoo.argtypes = [ctypes.POINTER(Foo)]
+        library.c2fbReadMappedFoo.restype = ctypes.c_int
+    for value in (-7, 0, 42):
+        record = Foo(value)
+        assert reference.c2fbReadMappedFoo(ctypes.byref(record)) == \
+            converted.c2fbReadMappedFoo(ctypes.byref(record)) == value
+
+
+def check_generic_body_source_unit_incomplete_record_pointer(
+    converter, fbc, cc, work
+):
+    # An opaque record needs only pointer-sized storage in an owning record.
+    source_directory = work / "generic-body-source-unit-incomplete-record-pointer"
+    source_directory.mkdir()
+    header = source_directory / "records.h"
+    header.write_text(
+        "typedef struct Opaque Opaque;\n"
+        "typedef struct Holder { Opaque *opaque; } Holder;\n"
+    )
+    source = source_directory / "check_opaque.c"
+    source.write_text(
+        '#include "records.h"\n'
+        "int c2fbHasOpaque(Holder *holder) { return holder->opaque != 0; }\n"
+    )
+    candidate = source_directory / "check_opaque_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types",
+        "--header-compiler-option=-I" + str(source_directory),
+        "--body-compiler-option=-I" + str(source_directory),
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+    type_context = candidate.with_name(
+        candidate.stem + "_types.bi").read_text()
+    assert "Type c2fb_Opaque As Any" in type_context, type_context
+    assert "opaque As Any Ptr" in type_context, type_context
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-I", str(source_directory), "-o", str(reference_path)],
+        cwd=source_directory)
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "check_opaque_candidates.bas"\n')
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(wrapper), "-x", str(converted_path)],
+        cwd=source_directory)
+
+    class Holder(ctypes.Structure):
+        _fields_ = [("opaque", ctypes.c_void_p)]
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        library.c2fbHasOpaque.argtypes = [ctypes.POINTER(Holder)]
+        library.c2fbHasOpaque.restype = ctypes.c_int
+    for value in (0, 7):
+        target = ctypes.c_int(value)
+        pointer = None if value == 0 else ctypes.cast(
+            ctypes.pointer(target), ctypes.c_void_p)
+        holder = Holder(pointer)
+        assert reference.c2fbHasOpaque(ctypes.byref(holder)) == \
+            converted.c2fbHasOpaque(ctypes.byref(holder)) == int(value != 0)
+
+
+def check_generic_body_source_unit_internal_helper_definition(
+    converter, fbc, cc, work
+):
+    # A translated static helper owns its symbol inside the candidate module.
+    source_directory = work / "generic-body-source-unit-internal-helper"
+    source_directory.mkdir()
+    source = source_directory / "helpers.c"
+    source.write_text(
+        "static int c2fbHelper(int value) { return value * 2 + 3; }\n"
+        "int c2fbCaller(int value) { return c2fbHelper(value) + 1; }\n"
+    )
+    candidate = source_directory / "helpers_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+    assert "Declare Function c2fbHelper" not in candidate.read_text()
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "helpers_candidates.bas"\n')
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(wrapper), "-x", str(converted_path)],
+        cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        library.c2fbCaller.argtypes = [ctypes.c_int]
+        library.c2fbCaller.restype = ctypes.c_int
+    for value in (-19, 0, 7):
+        assert reference.c2fbCaller(value) == converted.c2fbCaller(value) == \
+            value * 2 + 4
+
+
+def check_generic_body_source_unit_forward_helper_definition(
+    converter, fbc, cc, work
+):
+    # A C function may call a later definition; FreeBASIC needs a forward Declare.
+    source_directory = work / "generic-body-source-unit-forward-helper"
+    source_directory.mkdir()
+    source = source_directory / "forward_helper.c"
+    source.write_text(
+        "int c2fbLaterHelper(int value);\n"
+        "int c2fbForwardCaller(int value) {\n"
+        "    return c2fbLaterHelper(value) + 1;\n"
+        "}\n"
+        "int c2fbLaterHelper(int value) { return value * 2 + 3; }\n"
+        "static int c2fbStaticLaterHelper(int value);\n"
+        "int c2fbStaticForwardCaller(int value) {\n"
+        "    return c2fbStaticLaterHelper(value) + 1;\n"
+        "}\n"
+        "static int c2fbStaticLaterHelper(int value) { return value * 3 + 2; }\n"
+    )
+    candidate = source_directory / "forward_helper_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 4 simple functions; skipped 0" in summary, summary
+    generated = candidate.read_text()
+    assert generated.count('Declare Function c2fbLaterHelper') == 1, generated
+    assert generated.count('Declare Function c2fbStaticLaterHelper') == 1, generated
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        for function_name in (
+            "c2fbForwardCaller", "c2fbStaticForwardCaller",
+        ):
+            function = getattr(library, function_name)
+            function.argtypes = [ctypes.c_int]
+            function.restype = ctypes.c_int
+    for value in (-19, 0, 7):
+        assert reference.c2fbForwardCaller(value) == \
+            converted.c2fbForwardCaller(value) == value * 2 + 4
+        assert reference.c2fbStaticForwardCaller(value) == \
+            converted.c2fbStaticForwardCaller(value) == value * 3 + 3
+
+
+def check_generic_body_source_unit_local_name_shadows_typedef(
+    converter, fbc, cc, work
+):
+    # A C declarator name can shadow a typedef and retain weaker alignment.
+    source_directory = work / "generic-body-local-name-shadows-typedef"
+    source_directory.mkdir()
+    source = source_directory / "shadow.c"
+    source.write_text(
+        "typedef unsigned char u8;\n"
+        "static unsigned char *c2fbReturnBytePointer(unsigned char *value) {\n"
+        "    return value;\n"
+        "}\n"
+        "unsigned char c2fbShadowedTypedefPointer(unsigned char *value) {\n"
+        "    __attribute__((aligned(2))) unsigned char *u8 = "
+        "c2fbReturnBytePointer(value);\n"
+        "    return *u8;\n"
+        "}\n"
+    )
+    candidate = source_directory / "shadow_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        function = library.c2fbShadowedTypedefPointer
+        function.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+        function.restype = ctypes.c_ubyte
+    for value in (0, 1, 0x7f, 0xff):
+        storage = ctypes.c_ubyte(value)
+        assert reference.c2fbShadowedTypedefPointer(ctypes.byref(storage)) == \
+            converted.c2fbShadowedTypedefPointer(ctypes.byref(storage)) == value
+
+
+def check_generic_body_source_unit_const_record_value_copy(
+    converter, fbc, cc, work
+):
+    # Top-level const on a struct value does not prohibit a C value copy.
+    source_directory = work / "generic-body-const-record-value-copy"
+    source_directory.mkdir()
+    source = source_directory / "record_copy.c"
+    source.write_text(
+        "typedef struct C2fbRecord { int value; } C2fbRecord;\n"
+        "int c2fbCopyConstRecord(const C2fbRecord *source) {\n"
+        "    C2fbRecord copy = *source;\n"
+        "    return copy.value;\n"
+        "}\n"
+    )
+    candidate = source_directory / "record_copy_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    class Record(ctypes.Structure):
+        _fields_ = [("value", ctypes.c_int)]
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        function = library.c2fbCopyConstRecord
+        function.argtypes = [ctypes.POINTER(Record)]
+        function.restype = ctypes.c_int
+    for value in (-17, 0, 42):
+        record = Record(value)
+        assert reference.c2fbCopyConstRecord(ctypes.byref(record)) == \
+            converted.c2fbCopyConstRecord(ctypes.byref(record)) == value
+
+
+def check_generic_body_source_unit_goto_return_path(
+    converter, fbc, cc, work
+):
+    # A goto may reach a return after a branch that has already returned.
+    source_directory = work / "generic-body-goto-return-path"
+    source_directory.mkdir()
+    source = source_directory / "goto_return.c"
+    source.write_text(
+        "int *c2fbGotoReturnPath(int *value, int use_value) {\n"
+        "    if (use_value) goto return_value;\n"
+        "    return 0;\n"
+        "return_value:\n"
+        "    return value;\n"
+        "}\n"
+    )
+    candidate = source_directory / "goto_return_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        function = library.c2fbGotoReturnPath
+        function.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        function.restype = ctypes.POINTER(ctypes.c_int)
+    value = ctypes.c_int(37)
+    pointer = ctypes.byref(value)
+    reference_used = reference.c2fbGotoReturnPath(pointer, 1)
+    converted_used = converted.c2fbGotoReturnPath(pointer, 1)
+    assert ctypes.cast(reference_used, ctypes.c_void_p).value == \
+        ctypes.cast(pointer, ctypes.c_void_p).value
+    assert ctypes.cast(converted_used, ctypes.c_void_p).value == \
+        ctypes.cast(pointer, ctypes.c_void_p).value
+    assert not reference.c2fbGotoReturnPath(pointer, 0)
+    assert not converted.c2fbGotoReturnPath(pointer, 0)
+
+
+def check_generic_body_source_unit_intrinsic_name_collision(
+    converter, fbc, cc, work
+):
+    # FreeBASIC's Hex intrinsic is case-insensitive with this C function name.
+    source_directory = work / "generic-body-source-unit-intrinsic-name-collision"
+    source_directory.mkdir()
+    source = source_directory / "hex.c"
+    source.write_text(
+        "int Hex(unsigned char value) { return value ^ 0x5a; }\n"
+        "int c2fbCallHex(unsigned char value) { return Hex(value) + 1; }\n"
+    )
+    candidate = source_directory / "hex_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+    generated = candidate.read_text()
+    assert 'Function Hex_ CDecl Alias "Hex"' in generated, generated
+    assert "Declare Function Hex_" not in generated, generated
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        library.c2fbCallHex.argtypes = [ctypes.c_ubyte]
+        library.c2fbCallHex.restype = ctypes.c_int
+    for value in (0, 17, 255):
+        assert reference.c2fbCallHex(value) == converted.c2fbCallHex(value) == \
+            ((value ^ 0x5a) + 1)
+
+
+def check_generic_body_function_name_identifiers(converter, fbc, cc, work):
+    # GCC's function-name identifiers are static C strings, not variables.
+    source_directory = work / "generic-body-function-name-identifiers"
+    source_directory.mkdir()
+    source = source_directory / "function_name.c"
+    source.write_text(
+        "const char *c2fbNameFunction(void) { return __FUNCTION__; }\n"
+        "const char *c2fbNameFunc(void) { return __func__; }\n"
+        "const char *c2fbNamePretty(void) { return __PRETTY_FUNCTION__; }\n"
+    )
+    candidate = source_directory / "function_name_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 3 simple functions; skipped 0" in summary, summary
+    generated = candidate.read_text()
+    for function_name in (
+        "c2fbNameFunction", "c2fbNameFunc", "c2fbNamePretty",
+    ):
+        assert f'StrPtr(!"{function_name}")' in generated, generated
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text(
+        '#include once "function_name_candidates.bas"\n'
+        'Function main() As Integer\n'
+        '    If *c2fbNameFunction() <> "c2fbNameFunction" Then Return 1\n'
+        '    If *c2fbNameFunc() <> "c2fbNameFunc" Then Return 2\n'
+        '    If *c2fbNamePretty() <> "c2fbNamePretty" Then Return 3\n'
+        '    Return 0\n'
+        'End Function\n'
+        'End main()\n'
+    )
+    executable = source_directory / "check"
+    run(fbc + ["-w", "all", str(wrapper), "-x", str(executable)],
+        cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    for function_name in (
+        "c2fbNameFunction", "c2fbNameFunc", "c2fbNamePretty",
+    ):
+        function = getattr(reference, function_name)
+        function.restype = ctypes.c_char_p
+        assert function() == function_name.encode()
+
+
+def check_generic_body_const_pointer_typedef(converter, fbc, cc, work):
+    # const on a pointer typedef applies to the pointer object, not its pointee.
+    source_directory = work / "generic-body-const-pointer-typedef"
+    source_directory.mkdir()
+    source = source_directory / "const_pointer.c"
+    source.write_text(
+        "typedef unsigned short * C2fbPointer;\n"
+        "C2fbPointer c2fbCopyConstPointer(const C2fbPointer source) {\n"
+        "    C2fbPointer copy = source;\n"
+        "    return copy;\n"
+        "}\n"
+    )
+    candidate = source_directory / "const_pointer_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        function = library.c2fbCopyConstPointer
+        function.argtypes = [ctypes.POINTER(ctypes.c_ushort)]
+        function.restype = ctypes.POINTER(ctypes.c_ushort)
+    for values in ((0, 0x1234), (1, 0xabcd), (7, 0xffff)):
+        storage = (ctypes.c_ushort * len(values))(*values)
+        expected = ctypes.addressof(storage)
+        reference_result = reference.c2fbCopyConstPointer(storage)
+        converted_result = converted.c2fbCopyConstPointer(storage)
+        assert ctypes.cast(reference_result, ctypes.c_void_p).value == expected
+        assert ctypes.cast(converted_result, ctypes.c_void_p).value == expected
 
 
 def check_generic_body_source_unit_sizeof_offset_local_array(
@@ -8263,6 +9212,54 @@ def check_generic_body_source_unit_enum_sized_external_arrays(
             converted.c2fbReadEnumSizedItem(index) == expected
 
 
+def check_generic_body_global_record_array_cast_enum_bound(
+    converter, fbc, cc, work
+):
+    # A C cast does not change the enum value used as a file-scope array bound.
+    source_directory = work / "generic-body-global-record-array-cast-enum-bound"
+    source_directory.mkdir()
+    source = source_directory / "record_array.c"
+    source.write_text(
+        "enum { C2FB_RECORD_ITEM_COUNT = 3 };\n"
+        "struct Item { unsigned int value; };\n"
+        "struct Item c2fb_record_items[(int)(C2FB_RECORD_ITEM_COUNT + 1)] = {\n"
+        "    { 11 }, { 13 }, { 17 }, { 19 }\n"
+        "};\n"
+        "int c2fbReadCastEnumItem(int index) {\n"
+        "    if (index < 0 || index >= C2FB_RECORD_ITEM_COUNT + 1) return -1;\n"
+        "    return c2fb_record_items[index].value;\n"
+        "}\n"
+    )
+    candidate = source_directory / "record_array_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--body-option=--include-global-definitions",
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+    generated = candidate.read_text()
+    assert "c2fb global definition c2fb_record_items" in generated, generated
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    converted_path = source_directory / "converted.so"
+    run(fbc + ["-w", "all", "-dll", str(candidate), "-x",
+               str(converted_path)], cwd=source_directory)
+
+    reference = ctypes.CDLL(str(reference_path))
+    converted = ctypes.CDLL(str(converted_path))
+    for library in (reference, converted):
+        function = library.c2fbReadCastEnumItem
+        function.argtypes = [ctypes.c_int]
+        function.restype = ctypes.c_int
+    for index, expected in ((-1, -1), (0, 11), (1, 13), (2, 17),
+                            (3, 19), (4, -1)):
+        assert reference.c2fbReadCastEnumItem(index) == \
+            converted.c2fbReadCastEnumItem(index) == expected
+
+
 def check_generic_body_source_unit_multidimensional_file_static_arrays(
     converter, fbc, cc, work
 ):
@@ -8514,6 +9511,53 @@ def check_generic_body_array_address_to_void_pointer(
             reference.c2fbPassArrayAddress() ==
             converted.c2fbPassArrayAddress() == 1
         )
+
+
+def check_generic_body_wide_string_cast_storage(converter, fbc, cc, work):
+    # An explicit pointer cast must not change the storage type of L"".
+    source_directory = work / "generic-body-wide-string-cast-storage"
+    source_directory.mkdir()
+    source = source_directory / "wide_string_cast.c"
+    source.write_text(
+        "#include <wchar.h>\n"
+        "unsigned short c2fbReadWideCast(const unsigned short *value) {\n"
+        "    return value[0];\n"
+        "}\n"
+        "int c2fbWideStringCast(void) {\n"
+        "    return c2fbReadWideCast((const unsigned short *)L\"\");\n"
+        "}\n"
+    )
+    candidate = source_directory / "wide_string_cast_candidates.bas"
+    body_profile = Path(__file__).resolve().parents[1] / "profiles" / \
+        "freebasic-linux-glibc-x86_64-body.rsp"
+    summary = run([
+        converter, "translate-simple-generic-c", str(source),
+        str(candidate), "@" + str(body_profile), *cc,
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+    assert "c2fb_internal_static_wchar_array_" in candidate.read_text()
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    reference = ctypes.CDLL(str(reference_path))
+    reference_function = reference.c2fbWideStringCast
+    reference_function.argtypes = []
+    reference_function.restype = ctypes.c_int
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text(
+        '#include once "wide_string_cast_candidates.bas"\n'
+    )
+    for backend, flags in (("native", []), ("gcc", ["-gen", "gcc"])):
+        converted_path = source_directory / f"converted-{backend}.so"
+        run(fbc + flags + ["-w", "all", "-dll", str(wrapper), "-x",
+                           str(converted_path)], cwd=source_directory)
+        converted = ctypes.CDLL(str(converted_path))
+        converted_function = converted.c2fbWideStringCast
+        converted_function.argtypes = []
+        converted_function.restype = ctypes.c_int
+        assert converted_function() == reference_function() == 0
 
 
 def check_generic_body_wide_character_static_initializer(
@@ -9867,6 +10911,57 @@ def check_generic_body_local_record_array_initializer(converter, fbc, cc, work):
             )
 
 
+def check_generic_body_local_array_typedef_initializer(converter, fbc, cc, work):
+    source_directory = work / "generic-body-local-array-typedef-initializer"
+    source_directory.mkdir()
+    source = source_directory / "array_typedef.c"
+    source.write_text(
+        "typedef int t_codes[4];\n"
+        "int c2fbLocalArrayTypedefInitializer(int index) {\n"
+        "    const t_codes codes[] = {\n"
+        "        {96, 128, 175, 307},\n"
+        "        {97, 146, 176, 309}\n"
+        "    };\n"
+        "    const t_codes *code = &codes[0];\n"
+        "    if (index != 0) code = &codes[index];\n"
+        "    return (*code)[3] + codes[1][0];\n"
+        "}\n"
+    )
+    candidate = source_directory / "array_typedef_candidates.bas"
+    summary = run([
+        converter, "translate-simple-generic-c", str(source), str(candidate),
+        *cc,
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c11", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)])
+    reference = ctypes.CDLL(str(reference_path))
+    reference_function = reference.c2fbLocalArrayTypedefInitializer
+    reference_function.argtypes = [ctypes.c_int]
+    reference_function.restype = ctypes.c_int
+
+    for backend, backend_flags in (
+        ("native", []), ("gcc", ["-gen", "gcc"]),
+        ("llvm", ["-gen", "llvm"]),
+    ):
+        converted_path = source_directory / f"converted-{backend}.so"
+        run(fbc + backend_flags + [
+            "-w", "all", "-dll", str(candidate), "-x", str(converted_path),
+        ])
+        converted = ctypes.CDLL(str(converted_path))
+        converted_function = converted.c2fbLocalArrayTypedefInitializer
+        converted_function.argtypes = [ctypes.c_int]
+        converted_function.restype = ctypes.c_int
+        for index, expected in ((0, 404), (1, 406)):
+            c_result = reference_function(index)
+            fb_result = converted_function(index)
+            assert c_result == expected and fb_result == c_result, (
+                backend, index, c_result, fb_result, expected,
+            )
+
+
 def check_generic_body_file_scope_records(converter, fbc, cc, work):
     # Generate a private FB type when the C source owns a simple complete struct.
     source_directory = work / "generic-body-file-scope-records"
@@ -10377,6 +11472,99 @@ def check_generic_body_static_record_array_initializers(
         function.restype = ctypes.c_int
     for index in (0, 1):
         assert converted_function(index) == reference_function(index)
+
+
+def check_generic_body_static_local_null_member_offset(
+    converter, fbc, cc, work
+):
+    # gperf encodes string-pool offsets with address-of a null record pointer.
+    source_directory = work / "generic-body-static-local-null-member-offset"
+    source_directory.mkdir()
+    source = source_directory / "null_member_offset.c"
+    source.write_text(
+        "#include <stddef.h>\n"
+        "typedef struct C2fbGperfEntry { int offset; const char *name; } "
+        "C2fbGperfEntry;\n"
+        "typedef struct C2fbStringPool { char prefix; "
+        "char stringpool_str4[4]; } C2fbStringPool;\n"
+        "int c2fbGperfOffset(void) {\n"
+        "    static const C2fbGperfEntry wordlist[] = {\n"
+        "        { (int)(size_t)&((C2fbStringPool *)0)->stringpool_str4, "
+        '"name" }\n'
+        "    };\n"
+        "    return wordlist[0].offset;\n"
+        "}\n"
+    )
+    candidate = source_directory / "null_member_offset_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types",
+        "--body-option=--include-global-definitions",
+        "--header-compiler-option=-std=gnu11",
+        "--body-compiler-option=-std=gnu11",
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    wrapper = source_directory / "null_member_offset_check.bas"
+    wrapper.write_text(
+        f'#include once "{candidate.as_posix()}"\n'
+        "If c2fbGperfOffset() <> 1 Then End 1\n"
+    )
+    executable = source_directory / "null_member_offset_check"
+    run(fbc + ["-w", "all", str(wrapper), "-x", str(executable)],
+        cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
+
+
+def check_generic_body_large_static_local_record_array(
+    converter, fbc, cc, work
+):
+    # Generated lookup tables can exceed the ordinary local-symbol limit.
+    source_directory = work / "generic-body-large-static-local-record-array"
+    source_directory.mkdir()
+    source = source_directory / "large_record_array.c"
+    entries = [
+        "        { "
+        "(int)(size_t)&((struct C2fbLargeStringPool *)0)->stringpool_str4, "
+        f'"name{index:04d}" }}'
+        for index in range(600)
+    ]
+    source.write_text(
+        "#include <stddef.h>\n"
+        "struct C2fbLargeEntry { int offset; const char *name; };\n"
+        "struct C2fbLargeStringPool { char prefix; "
+        "char stringpool_str4[4]; };\n"
+        "int c2fbLargeRecordOffset(int index) {\n"
+        "    static const struct C2fbLargeEntry wordlist[] = {\n"
+        + ",\n".join(entries) + "\n"
+        "    };\n"
+        "    return wordlist[index].offset;\n"
+        "}\n"
+    )
+    candidate = source_directory / "large_record_array_candidates.bas"
+    source_unit_tool = Path(__file__).resolve().parents[1] / "c2fb_source_unit.py"
+    summary = run([
+        sys.executable, str(source_unit_tool), str(source), str(candidate),
+        "--converter", converter, "--compiler", cc[0],
+        "--include-header-types",
+        "--body-option=--include-global-definitions",
+        "--header-compiler-option=-std=gnu11",
+        "--body-compiler-option=-std=gnu11",
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    wrapper = source_directory / "large_record_array_check.bas"
+    wrapper.write_text(
+        f'#include once "{candidate.as_posix()}"\n'
+        "If c2fbLargeRecordOffset(0) <> 1 Then End 1\n"
+        "If c2fbLargeRecordOffset(599) <> 1 Then End 2\n"
+    )
+    executable = source_directory / "large_record_array_check"
+    run(fbc + ["-w", "all", str(wrapper), "-x", str(executable)],
+        cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
 
 
 def check_generic_body_static_union_array_first_initializer(
@@ -11019,6 +12207,68 @@ def check_generic_body_assert_expansion_in_conditional_comma(
             expected_calls = reference.c2fbCallCount() - reference_calls_before
             actual_calls = converted.c2fbCallCount() - converted_calls_before
             assert actual_calls == expected_calls
+
+
+def check_generic_body_glibc_assert_expansion(converter, fbc, cc, work):
+    # Older glibc assert macros use a sizeof conditional instead of
+    # __assert_single_arg. The condition still runs once at runtime.
+    source_directory = work / "generic-body-glibc-assert-expansion"
+    source_directory.mkdir()
+    source = source_directory / "glibc_assert.c"
+    source.write_text(
+        "#include <assert.h>\n"
+        "#include <stddef.h>\n"
+        "#include <string.h>\n"
+        "int c2fbGlibcAssert(int value) {\n"
+        "    assert(value++ > 0);\n"
+        "    return value;\n"
+        "}\n"
+        "int c2fbGlibcAssertLocalStringLength(const char *s,\n"
+        "    const char *from, const char *to) {\n"
+        "    const size_t l1 = strlen(from);\n"
+        "    const size_t l2 = strlen(to);\n"
+        "    assert(strlen(s) - ((long)l1 - l2) < 80);\n"
+        "    return (int)l1 - (int)l2;\n"
+        "}\n"
+    )
+    candidate = source_directory / "glibc_assert_candidates.bas"
+    summary = run([
+        converter, "translate-simple-generic-c", str(source), str(candidate),
+        cc[0],
+    ])
+    assert "translated 2 simple functions; skipped 0" in summary, summary
+    generated = candidate.read_text()
+    assert "__assert_fail" in generated, generated
+    assert "If (" in generated, generated
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=gnu11", "-O2", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)])
+    reference = ctypes.CDLL(str(reference_path))
+    for backend, flags in (("native", []), ("gcc", ["-gen", "gcc"])):
+        converted_path = source_directory / f"converted-{backend}.so"
+        run(fbc + flags + ["-w", "all", "-dll", str(candidate),
+                           "-x", str(converted_path)])
+        converted = ctypes.CDLL(str(converted_path))
+        for library in (reference, converted):
+            library.c2fbGlibcAssert.argtypes = [ctypes.c_int]
+            library.c2fbGlibcAssert.restype = ctypes.c_int
+            library.c2fbGlibcAssertLocalStringLength.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            library.c2fbGlibcAssertLocalStringLength.restype = ctypes.c_int
+        for value in (1, 2, 19):
+            assert reference.c2fbGlibcAssert(value) == \
+                converted.c2fbGlibcAssert(value) == value + 1
+        for text, source, replacement in (
+            (b"x" * 50, b"from!", b"to"),
+            (b"x" * 79, b"abc", b"z"),
+        ):
+            expected = len(source) - len(replacement)
+            assert reference.c2fbGlibcAssertLocalStringLength(
+                text, source, replacement) == \
+                converted.c2fbGlibcAssertLocalStringLength(
+                    text, source, replacement) == expected
 
 
 def check_generic_body_source_unit_emitted_enum_names(
@@ -15647,6 +16897,157 @@ def check_generic_header_large_static_array_initializer(converter, fbc, cc, work
     fb_values = run([str(executable)], cwd=source_directory).split()
     assert fb_values == c_values, \
         f"Static array bytes differ: C={c_values[:8]}, FreeBASIC={fb_values[:8]}"
+
+
+def check_generic_header_skips_excluded_initializer_values(
+    converter, fbc, work
+):
+    # Type-only passes retain record layouts around excluded generated tables.
+    source_directory = work / "generic-header-skips-excluded-initializers"
+    source_directory.mkdir()
+    element_count = 20000
+    values = ", ".join(str(index % 256) for index in range(element_count))
+    source = source_directory / "excluded_table.h"
+    source.write_text(
+        "typedef struct c2fb_before_record { unsigned int value; } "
+        "c2fb_before_record;\n"
+        f"static const unsigned char c2fb_filtered_table[{element_count}] "
+        f"= {{{values}}};\n"
+        "typedef struct c2fb_after_record { unsigned long value; } "
+        "c2fb_after_record;\n"
+    )
+    binding = source_directory / "excluded_table.bi"
+    summary = run([
+        converter, "generic-header", str(source), str(binding), "cc",
+        "--exclude=*", "--exclude-proc=*", "--preserve-type-dependencies",
+        "--emit-source=*",
+    ])
+    generated = binding.read_text()
+    assert "emitted 2 record layouts" in summary, summary
+    assert "c2fb_before_record" in generated, generated
+    assert "c2fb_after_record" in generated, generated
+    assert "c2fb_filtered_table" not in generated, generated
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "excluded_table.bi"\n')
+    run(fbc + ["-w", "all", "-c", str(wrapper), "-o",
+               str(source_directory / "check.o")], cwd=source_directory)
+
+
+def check_generic_header_skips_excluded_source_data(converter, fbc, work):
+    # Excluded generated data headers should not hide later record layouts.
+    source_directory = work / "generic-header-skips-excluded-source-data"
+    codepages_directory = source_directory / "src" / "codepages"
+    codepages_directory.mkdir(parents=True)
+    table = codepages_directory / "tables.h"
+    table_values = ", ".join(str(index % 256) for index in range(300_000))
+    table.write_text(
+        "static const unsigned int c2fbExcludedTable[300000] = {"
+        + table_values + "};\n"
+    )
+    source = codepages_directory / "codepages.c"
+    source.write_text(
+        '#include "tables.h"\n'
+        "typedef struct c2fb_codepages_record { unsigned long value; } "
+        "c2fb_codepages_record;\n"
+    )
+    binding = source_directory / "codepages.bi"
+    summary = run([
+        converter, "generic-header", str(source), str(binding), "cc",
+        "--include-static-objects", "--private-static-objects",
+        "--exclude=*", "--exclude-proc=*", "--preserve-type-dependencies",
+        "--emit-source=*", "--exclude-source=src/codepages/*.h",
+    ])
+    generated = binding.read_text()
+    assert "emitted 1 record layouts" in summary, summary
+    assert "c2fb_codepages_record" in generated, generated
+    assert "c2fbExcludedTable" not in generated, generated
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "codepages.bi"\n')
+    run(fbc + ["-w", "all", "-c", str(wrapper), "-o",
+               str(source_directory / "check.o")], cwd=source_directory)
+
+    inline_directory = work / "generic-header-inline-skips-excluded-source-data"
+    inline_codepages_directory = inline_directory / "src" / "codepages"
+    inline_codepages_directory.mkdir(parents=True)
+    inline_table = inline_codepages_directory / "tables.h"
+    inline_table.write_text(
+        "static const unsigned int c2fbExcludedInlineTable[300000] = {"
+        + table_values + "};\n"
+    )
+    inline_source = inline_codepages_directory / "codepages.c"
+    inline_source.write_text(
+        '#include "tables.h"\n'
+        "typedef struct c2fb_inline_codepages_record { unsigned long value; } "
+        "c2fb_inline_codepages_record;\n"
+        "static inline int excludedHeaderInline(int value) {\n"
+        "    return value + 1;\n"
+        "}\n"
+    )
+    inline_binding = inline_directory / "codepages.bi"
+    inline_summary = run([
+        converter, "generic-header", str(inline_source), str(inline_binding), "cc",
+        "--exclude-variable=*", "--preserve-type-dependencies",
+        "--emit-source=*", "--exclude-source=src/codepages/*.h",
+    ])
+    inline_generated = inline_binding.read_text()
+    assert "emitted 1 record layouts" in inline_summary, inline_summary
+    assert "c2fb_inline_codepages_record" in inline_generated, inline_generated
+    assert "#define c2fb_excludedHeaderInline(" in inline_generated, inline_generated
+
+    inline_wrapper = inline_directory / "check.bas"
+    inline_wrapper.write_text(
+        '#include once "codepages.bi"\n'
+        "If c2fb_excludedHeaderInline(7) <> 8 Then End 1\n"
+    )
+    inline_executable = inline_directory / "check"
+    run(fbc + ["-w", "all", str(inline_wrapper), "-x", str(inline_executable)],
+        cwd=inline_directory)
+    run([str(inline_executable)], cwd=inline_directory)
+
+
+def check_generic_header_large_static_initializer_chunk_scan(converter, fbc, work):
+    # Large hexadecimal C tables must remain within the bounded token path.
+    source_directory = work / "generic-header-large-static-initializer-chunk-scan"
+    source_directory.mkdir()
+    table = source_directory / "table.h"
+    element_count = 100_866
+    table_rows = [
+        ", ".join(
+            f"0x{index % 256:02X}"
+            for index in range(start, min(start + 1000, element_count))
+        )
+        for start in range(0, element_count, 1000)
+    ]
+    table.write_text(
+        f"static const unsigned int c2fbStaticTable[{element_count}] = {{\n    "
+        + ",\n    ".join(table_rows) + "\n};\n"
+    )
+    source = source_directory / "source.c"
+    source.write_text('#include "table.h"\n')
+    binding = source_directory / "table.bi"
+    summary = run([
+        converter, "generic-header", str(source), str(binding), "cc",
+        "--include-static-objects", "--private-static-objects",
+        "--exclude=*", "--exclude-proc=*", "--preserve-type-dependencies",
+        "--emit-source=*",
+    ])
+    generated = binding.read_text()
+    assert "1 module-static objects" in summary, summary
+    assert f"c2fb_c2fbStaticTable(0 To {element_count - 1})" in generated, generated
+    assert "&hFF" in generated, generated
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text(
+        '#include once "table.bi"\n'
+        "If c2fb_c2fbStaticTable(255) <> &hFF Then End 1\n"
+        "If c2fb_c2fbStaticTable(100865) <> 1 Then End 2\n"
+    )
+    executable = source_directory / "check"
+    run(fbc + ["-w", "all", str(wrapper), "-x", str(executable)],
+        cwd=source_directory)
+    run([str(executable)], cwd=source_directory)
 
 
 def check_generic_header_assembler_names(converter, fbc, cc, work):
@@ -24225,6 +25626,11 @@ def check_generic_body_automatic_unsized_character_array(
     source_directory = work / "generic-body-automatic-unsized-character-array"
     source_directory.mkdir()
     source = source_directory / "automatic_unsized_character_array.c"
+    long_text = "L" * 1024
+    long_literal_lines = "\n".join(
+        '        "' + long_text[offset:offset + 64] + '"'
+        for offset in range(0, len(long_text), 64)
+    )
     source.write_text(
         "#include <string.h>\n"
         "int c2fbAutomaticUnsizedCharacterArray(int replacement) {\n"
@@ -24235,13 +25641,23 @@ def check_generic_body_automatic_unsized_character_array(
         "        return -1;\n"
         "    return (int) strlen(program);\n"
         "}\n"
+        "int c2fbAutomaticLongConstStringArray(void) {\n"
+        "    const char text[] =\n"
+        + long_literal_lines + ";\n"
+        "    return (int) sizeof(text) + text[1023];\n"
+        "}\n"
+        "int c2fbAutomaticLongFixedStringArray(void) {\n"
+        "    char text[1024] =\n"
+        + long_literal_lines + ";\n"
+        "    return (int) sizeof(text) + text[1023];\n"
+        "}\n"
     )
     candidate = source_directory / "automatic_unsized_character_array_candidates.bas"
     summary = run([
         converter, "translate-simple-generic-c", str(source),
         str(candidate), *cc,
     ])
-    assert "translated 1 simple functions; skipped 0" in summary, summary
+    assert "translated 3 simple functions; skipped 0" in summary, summary
     generated = candidate.read_text()
     assert "As Byte" in generated and "Erase local" in generated, generated
 
@@ -24251,6 +25667,10 @@ def check_generic_body_automatic_unsized_character_array(
     reference = ctypes.CDLL(str(reference_path))
     reference.c2fbAutomaticUnsizedCharacterArray.argtypes = [ctypes.c_int]
     reference.c2fbAutomaticUnsizedCharacterArray.restype = ctypes.c_int
+    reference.c2fbAutomaticLongConstStringArray.argtypes = []
+    reference.c2fbAutomaticLongConstStringArray.restype = ctypes.c_int
+    reference.c2fbAutomaticLongFixedStringArray.argtypes = []
+    reference.c2fbAutomaticLongFixedStringArray.restype = ctypes.c_int
 
     for backend, flags in (("native", []), ("gcc", ["-gen", "gcc"])):
         converted_path = source_directory / f"converted-{backend}.so"
@@ -24259,9 +25679,62 @@ def check_generic_body_automatic_unsized_character_array(
         converted = ctypes.CDLL(str(converted_path))
         converted.c2fbAutomaticUnsizedCharacterArray.argtypes = [ctypes.c_int]
         converted.c2fbAutomaticUnsizedCharacterArray.restype = ctypes.c_int
+        converted.c2fbAutomaticLongConstStringArray.argtypes = []
+        converted.c2fbAutomaticLongConstStringArray.restype = ctypes.c_int
+        converted.c2fbAutomaticLongFixedStringArray.argtypes = []
+        converted.c2fbAutomaticLongFixedStringArray.restype = ctypes.c_int
         for replacement in (ord("X"), 0):
             assert reference.c2fbAutomaticUnsizedCharacterArray(replacement) == \
                 converted.c2fbAutomaticUnsizedCharacterArray(replacement) == 8
+        assert reference.c2fbAutomaticLongConstStringArray() == \
+            converted.c2fbAutomaticLongConstStringArray() == 1101
+        assert reference.c2fbAutomaticLongFixedStringArray() == \
+            converted.c2fbAutomaticLongFixedStringArray() == 1100
+
+
+def check_generic_body_large_plain_statement_body(converter, fbc, cc, work):
+    # Retained body lines should scan in chunks around braces and literals.
+    source_directory = work / "generic-body-large-plain-statement-body"
+    source_directory.mkdir()
+    source = source_directory / "large_plain_statement_body.c"
+    statement_count = 1024
+    special_runs = "    " + "if (value == 0) { ; } " * 32 + "\n"
+    source.write_text(
+        "int c2fbLargePlainStatementBody(int value) {\n"
+        "    if (value == 0) {\n"
+        '        const char marker[] = "line marker";\n'
+        "        if (marker[0] == 'l') value += 0;\n"
+        "    }\n"
+        + special_runs
+        + "    value += 1;\n" * statement_count
+        + "    return value;\n"
+        + "}\n"
+    )
+    candidate = source_directory / "large_plain_statement_body_candidates.bas"
+    summary = run([
+        converter, "translate-simple-generic-c", str(source),
+        str(candidate), *cc,
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)])
+    reference = ctypes.CDLL(str(reference_path))
+    reference.c2fbLargePlainStatementBody.argtypes = [ctypes.c_int]
+    reference.c2fbLargePlainStatementBody.restype = ctypes.c_int
+
+    for backend, flags in (("native", []), ("gcc", ["-gen", "gcc"])):
+        converted_path = source_directory / f"converted-{backend}.so"
+        run(fbc + flags + ["-w", "all", "-dll", str(candidate),
+                           "-x", str(converted_path)])
+        converted = ctypes.CDLL(str(converted_path))
+        converted.c2fbLargePlainStatementBody.argtypes = [ctypes.c_int]
+        converted.c2fbLargePlainStatementBody.restype = ctypes.c_int
+        for value in (-10, 0, 50):
+            assert reference.c2fbLargePlainStatementBody(value) == \
+                converted.c2fbLargePlainStatementBody(value) == \
+                value + statement_count
 
 
 def check_generic_body_static_local_mutable_character_array(converter, fbc, cc, work):
@@ -25207,13 +26680,27 @@ def check_generic_body_large_switch(converter, fbc, work):
         "    }\n"
         "    return space_output_delimiter_default;\n"
         "}\n"
+        "int c2fbSwitchRedundantBreaks(int value) {\n"
+        "    int result = 0;\n"
+        "    switch (value) {\n"
+        "    case 0:\n"
+        "        result = 10;\n"
+        "        break;\n"
+        "        break;\n"
+        "    default:\n"
+        "        result = 20;\n"
+        "        break;\n"
+        "        break;\n"
+        "    }\n"
+        "    return result;\n"
+        "}\n"
     )
     candidate = source_directory / "large_switch_candidates.bas"
     summary = run([
         converter, "translate-simple-generic-c", str(source),
         str(candidate), "cc",
     ])
-    assert "translated 3 simple functions; skipped 0" in summary, summary
+    assert "translated 4 simple functions; skipped 0" in summary, summary
 
     wrapper = source_directory / "check.bas"
     checks = (
@@ -25235,6 +26722,8 @@ def check_generic_body_large_switch(converter, fbc, work):
         )
         + "If c2fbSwitchIdentifierDefaultSuffix(1) <> 41 Then End 17\n"
         + "If c2fbSwitchIdentifierDefaultSuffix(0) <> -1 Then End 18\n"
+        + "If c2fbSwitchRedundantBreaks(0) <> 10 Then End 19\n"
+        + "If c2fbSwitchRedundantBreaks(1) <> 20 Then End 20\n"
     )
     for backend, flags in (("native", []), ("gcc", ["-gen", "gcc"])):
         executable = source_directory / f"check-{backend}"
@@ -31158,6 +32647,50 @@ def check_freebasic_source_libraries(converter, fbc, cc, source_root,
     )
 
 
+def check_generic_body_large_local_symbol_set(converter, fbc, cc, work):
+    # Macro-expanded DWG routines can declare hundreds of locals in one body.
+    source_directory = work / "generic-body-large-local-symbol-set"
+    source_directory.mkdir()
+    local_count = 600
+    source = source_directory / "large_local_symbol_set.c"
+    declarations = "".join(
+        f"    int c2fbLocal{index:04d} = {index};\n"
+        for index in range(local_count)
+    )
+    source.write_text(
+        "int c2fbLargeLocalSymbolSet(void) {\n" + declarations +
+        f"    return c2fbLocal{local_count - 1:04d};\n" +
+        "}\n"
+    )
+    candidate = source_directory / "large_local_symbol_set.bas"
+    summary = run([
+        converter, "translate-simple-generic-c", str(source),
+        str(candidate), *cc,
+    ])
+    assert "translated 1 simple functions; skipped 0" in summary, summary
+
+    reference_path = source_directory / "reference.so"
+    run(cc + ["-std=c99", "-shared", "-fPIC", str(source),
+              "-o", str(reference_path)], cwd=source_directory)
+    reference = ctypes.CDLL(str(reference_path))
+    reference_function = reference.c2fbLargeLocalSymbolSet
+    reference_function.argtypes = []
+    reference_function.restype = ctypes.c_int
+    assert reference_function() == local_count - 1
+
+    wrapper = source_directory / "check.bas"
+    wrapper.write_text('#include once "large_local_symbol_set.bas"\n')
+    for backend, flags in (("native", []), ("gcc", ["-gen", "gcc"])):
+        converted_path = source_directory / f"converted-{backend}.so"
+        run(fbc + flags + ["-w", "all", "-dll", str(wrapper), "-x",
+                           str(converted_path)], cwd=source_directory)
+        converted = ctypes.CDLL(str(converted_path))
+        converted_function = converted.c2fbLargeLocalSymbolSet
+        converted_function.argtypes = []
+        converted_function.restype = ctypes.c_int
+        assert converted_function() == reference_function()
+
+
 def check_generic_body_large_local_array_initializers(converter, fbc, work):
     # Initializer values must not consume the bounded declarator token buffer.
     automatic_values = [index * 509 for index in range(126)]
@@ -31265,7 +32798,7 @@ def main():
     parser.add_argument("--cc", default="cc")
     parser.add_argument(
         "--sqlite-source-directory", type=Path,
-        default=tool_directory.parent / "freebasic-sqlite",
+        default=default_sqlite_source(),
         help="companion FreeBASIC SQLite checkout used by SQLite-specific tests",
     )
     parser.add_argument(
@@ -31307,11 +32840,17 @@ def main():
         actual = procedure_names(generated.read_text())
         assert actual == expected, f"Missing candidates: {expected - actual}; extra: {actual - expected}"
         check_body_candidate_growth(converter, body_catalog, work)
+        check_generic_body_large_local_symbol_set(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_large_local_array_initializers(
             converter, shlex.split(args.fbc), work)
+        check_generic_body_large_plain_statement_body(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_record_array_zero_initializer(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_body_candidate_skip_summary(converter, work)
+        check_generic_body_include_source_origin(
+            converter, shlex.split(args.fbc), work)
         check_generic_body_long_boolean_chains(
             converter, shlex.split(args.fbc), work)
         check_generic_body_gnu_memory_clobber(
@@ -31326,6 +32865,8 @@ def main():
         check_generic_header_rgb_array_field(
             converter, shlex.split(args.fbc), work)
         check_generic_header_nonstring_field_attribute(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_header_counted_by_field_attribute(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_header_large_record_field_names(converter, work)
         check_generic_header_large_enum_index(
@@ -31507,6 +33048,12 @@ def main():
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_flexible_byte_array_access(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_flexible_byte_array_after_bitfield(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_union_flexible_record_member(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_nested_flexible_array_attribute(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_nonbyte_flexible_record_array(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_qualified_flexible_record_array(
@@ -31551,6 +33098,28 @@ def main():
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_type_keyword_field(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_type_name_collision(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_response_file_renames(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_incomplete_record_pointer(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_internal_helper_definition(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_forward_helper_definition(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_local_name_shadows_typedef(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_const_record_value_copy(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_goto_return_path(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_source_unit_intrinsic_name_collision(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_function_name_identifiers(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_const_pointer_typedef(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_sizeof_offset_local_array(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_large_array_member_sizeof(
@@ -31563,6 +33132,8 @@ def main():
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_enum_sized_external_arrays(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_global_record_array_cast_enum_bound(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_multidimensional_file_static_arrays(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_static_local_multidimensional_array(
@@ -31574,6 +33145,8 @@ def main():
         check_generic_body_setjmp_array_typedef_field(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_wide_character_static_initializer(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_wide_string_cast_storage(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_local_static_float_initializer_constants(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
@@ -31608,6 +33181,8 @@ def main():
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_local_record_array_initializer(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_local_array_typedef_initializer(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_file_scope_records(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_keep_unresolved_helper_declaration(
@@ -31617,6 +33192,10 @@ def main():
         check_generic_body_static_string_pointer_arrays(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_static_record_array_initializers(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_static_local_null_member_offset(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_large_static_local_record_array(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_static_union_array_first_initializer(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
@@ -31637,6 +33216,8 @@ def main():
         check_generic_body_sizeof_opaque_typedef_condition(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_assert_expansion_in_conditional_comma(
+            converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_body_glibc_assert_expansion(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_body_source_unit_emitted_enum_names(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
@@ -31717,6 +33298,10 @@ def main():
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_header_large_static_array_initializer(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
+        check_generic_header_skips_excluded_initializer_values(
+            converter, shlex.split(args.fbc), work)
+        check_generic_header_skips_excluded_source_data(
+            converter, shlex.split(args.fbc), work)
         check_generic_header_assembler_names(
             converter, shlex.split(args.fbc), shlex.split(args.cc), work)
         check_generic_header_type_rename_namespaces(

@@ -1331,8 +1331,16 @@ Private Function NormalizeGenericEnumIntegerCasts( _
                             Dim operandText As String = Mid( _
                                 sourceExpression, operandStart + 1, _
                                 operandEnd - operandStart - 2)
+                            Dim numericOperandText As String
+                            If ReplaceGenericEnumNamesWithIntegerValues( _
+                                translation, operandText, _
+                                numericOperandText) = 0 Then
+                                normalizedExpression &= Chr(currentByte)
+                                position += 1
+                                Continue While
+                            End If
                             Dim operandParser As SimpleArrayBoundParser
-                            operandParser.sourceText = operandText
+                            operandParser.sourceText = numericOperandText
                             operandParser.position = 1
                             Dim operandValue As LongInt
                             If ReadSimpleArrayBoundConditional( _

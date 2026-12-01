@@ -100,7 +100,12 @@ Private Function SimpleDigitValue(ByVal c As Long) As Long
 End Function
 
 Private Function StripComments(ByVal inputLine As String, ByRef insideBlock As Long) As String
-    Dim outputLine As String = ""
+    If insideBlock = 0 AndAlso InStr(inputLine, "/") = 0 Then _
+        Return inputLine
+
+    ' Pre-sized storage avoids quadratic reallocations on generated table rows.
+    Dim outputLine As String = Space(Len(inputLine))
+    Dim outputPosition As Long = 1
     Dim quote As Long = 0
     Dim i As Long = 1
 
@@ -115,31 +120,36 @@ Private Function StripComments(ByVal inputLine As String, ByRef insideBlock As L
                 i += 1
             End If
         ElseIf quote <> 0 Then
-            outputLine &= Chr(c)
+            Mid(outputLine, outputPosition, 1) = Chr(c)
+            outputPosition += 1
             If c = Asc("\") AndAlso i < Len(inputLine) Then
                 i += 1
-                outputLine &= Mid(inputLine, i, 1)
+                Mid(outputLine, outputPosition, 1) = Mid(inputLine, i, 1)
+                outputPosition += 1
             ElseIf c = quote Then
                 quote = 0
             End If
             i += 1
         ElseIf c = Asc("'") OrElse c = Asc("""") Then
             quote = c
-            outputLine &= Chr(c)
+            Mid(outputLine, outputPosition, 1) = Chr(c)
+            outputPosition += 1
             i += 1
         ElseIf c = Asc("/") AndAlso i < Len(inputLine) AndAlso Asc(inputLine, i + 1) = Asc("*") Then
             insideBlock = -1
-            outputLine &= " "
+            Mid(outputLine, outputPosition, 1) = " "
+            outputPosition += 1
             i += 2
         ElseIf c = Asc("/") AndAlso i < Len(inputLine) AndAlso Asc(inputLine, i + 1) = Asc("/") Then
             Exit While
         Else
-            outputLine &= Chr(c)
+            Mid(outputLine, outputPosition, 1) = Chr(c)
+            outputPosition += 1
             i += 1
         End If
     Wend
 
-    Return outputLine
+    Return Left(outputLine, outputPosition - 1)
 End Function
 
 Private Function IsAttributeToken(ByVal value As String) As Long

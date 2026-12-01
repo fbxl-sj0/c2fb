@@ -507,6 +507,17 @@ Private Function ParseSimpleSwitchStatement( _
 
             If ReadSimpleBreak(sourceText, parsePosition) <> 0 Then
                 branchBreaks = -1
+                ' Repeated breaks are valid unreachable C and do not change
+                ' where this switch branch exits.
+                Do
+                    Dim redundantBreakPosition As Long = parsePosition
+                    If ReadSimpleBreak( _
+                        sourceText, redundantBreakPosition) = 0 Then
+                        parsePosition = redundantBreakPosition
+                        Exit Do
+                    End If
+                    parsePosition = redundantBreakPosition
+                Loop
                 Exit While
             End If
 

@@ -3032,7 +3032,19 @@ Private Function ParseSimpleCallValue( _
                 callableNames(), callableCount, parameterNames(), _
                 parameterAliases(), parameterTypes(), parameterCount)
             parser.targetType = previousTargetType
-            If argumentParseStatus = 0 Then Return 0
+            If argumentParseStatus = 0 Then
+                If parser.context <> 0 AndAlso _
+                   parser.context[0].failureMessage = "" Then
+                    RecordSimpleBodyFailure( _
+                        parser.context[0], "unsupported-call-argument", _
+                        "could not parse argument " & _
+                        Trim(Str(argumentCount + 1)) & " to " & procedureName & _
+                        " (target type=" & IIf(targetType = "", "unspecified", targetType) & _
+                        ") at byte " & Trim(Str(parser.position)) & ": " & _
+                        Left(Mid(parser.sourceText, parser.position), 80))
+                End If
+                Return 0
+            End If
             If isExtraVariadicArgument <> 0 Then
                 Dim promotedType As String
                 If CBodyDefaultArgumentPromotionType( _
@@ -4397,10 +4409,24 @@ Private Function ParseSimpleUnaryValue( _
             value.typeName = "c2fb_c_int"
             parser.hasBooleanOperator = -1
         Case Asc("&")
+            If operand.isAddressAccessor <> 0 Then
+                ' A flexible-array tail accessor already evaluates to the
+                ' first element's address. C's &array expression has the same
+                ' address, even though its incomplete-array type has no
+                ' storage field in the generated FreeBASIC layout.
+                value = operand
+                value.isAddressAccessor = 0
+                value.isIncompleteArray = 0
+                value.isLValue = 0
+                Return -1
+            End If
             If operand.isIncompleteArray <> 0 Then Return 0
             If operand.isArrayStorageAlias <> 0 Then
-                If parser.targetType <> "Any Ptr" AndAlso _
-                   parser.targetType <> "Const Any Ptr" Then Return 0
+                If parser.targetType = "" OrElse _
+                   InStr(parser.targetType, " Ptr") = 0 Then Return 0
+                ' C pointer casts can reinterpret the array address as a
+                ' pointer to its first element. Both addresses have the same
+                ' value, so keep the BASIC array storage and cast its address.
                 value = operand
                 value.text = "CPtr(" & parser.targetType & ", @(" & _
                     operand.text & "))"
@@ -4416,12 +4442,6 @@ Private Function ParseSimpleUnaryValue( _
                 value.lValueText = ""
                 Return -1
             End If
-            If operand.isAddressAccessor <> 0 Then
-                value = operand
-                value.isAddressAccessor = 0
-                value.isLValue = 0
-                Return -1
-            End If
             If operand.isFunctionDesignator <> 0 Then
                 value = operand
                 value.isFunctionDesignator = 0
@@ -4429,8 +4449,10 @@ Private Function ParseSimpleUnaryValue( _
             End If
             If operand.isLayoutArray = 0 AndAlso _
                (operand.arrayCount > 0 OrElse operand.arrayBound <> "") Then
-                If parser.targetType <> "Any Ptr" AndAlso _
-                   parser.targetType <> "Const Any Ptr" Then Return 0
+                If parser.targetType = "" OrElse _
+                   InStr(parser.targetType, " Ptr") = 0 Then Return 0
+                ' A C pointer cast can turn an array address into its element
+                ' pointer type. FreeBASIC arrays decay to their first element.
                 value = operand
                 value.text = "CPtr(" & parser.targetType & ", " & operand.text & ")"
                 value.typeName = parser.targetType
@@ -4464,6 +4486,57 @@ Private Function ParseSimpleUnaryValue( _
             value.pointerCount = operand.pointerCount + 1
             value.volatileMask = operand.volatileMask
         Case Asc("*")
+            Dim localPointerToArrayElementType As String
+            Dim localPointerToArrayElementCount As Long = 0
+            Dim localPointerToArrayIsConst As Long = 0
+            If parser.context <> 0 Then
+                If LookupSimpleBodyPointerToArrayLocal( _
+                    parser.context[0], operand.lValueText, _
+                    localPointerToArrayElementType, _
+                    localPointerToArrayElementCount, _
+                    localPointerToArrayIsConst) = 0 Then
+                    LookupSimpleBodyPointerToArrayLocal( _
+                        parser.context[0], operand.text, _
+                        localPointerToArrayElementType, _
+                        localPointerToArrayElementCount, _
+                        localPointerToArrayIsConst)
+                End If
+            End If
+            If localPointerToArrayElementCount > 0 AndAlso _
+               localPointerToArrayElementType <> "" Then
+                ' A pointer to a C array typedef uses the element pointer's
+                ' ABI type. Keep its row width so *pointer still indexes as
+                ' the original C array when followed by another subscript.
+                value = operand
+                Dim pointerToArrayElementPointerType As String = _
+                    localPointerToArrayElementType & " Ptr"
+                value.text = "CPtr(" & pointerToArrayElementPointerType & ", " & _
+                    SimpleCharacterPointer(operand) & ")"
+                value.typeName = pointerToArrayElementPointerType
+                value.layoutType = pointerToArrayElementPointerType
+                value.storageType = pointerToArrayElementPointerType
+                value.cRecord = ""
+                value.pointerCount = _
+                    SimpleTypePointerDepth(pointerToArrayElementPointerType)
+                value.volatileMask = operand.volatileMask
+                value.isLValue = 0
+                value.lValueText = ""
+                value.isPointerToArray = 0
+                value.pointerToArrayElementCount = 0
+                value.arrayElementType = localPointerToArrayElementType
+                value.arrayCount = localPointerToArrayElementCount
+                value.arrayRank = 1
+                value.arrayBound = _
+                    Trim(Str(localPointerToArrayElementCount)) & "ULL"
+                value.arrayDimensions = value.arrayBound
+                value.isLayoutArray = 0
+                value.isIncompleteArray = 0
+                value.isAddressAccessor = -1
+                value.isReadOnly = localPointerToArrayIsConst
+                value.isFunctionDesignator = 0
+                value.isWholeCall = 0
+                Return -1
+            End If
             If IsCBodyCallbackTypeInContext( _
                 parser.translation[0], operand.typeName) <> 0 Then
                 ' Dereferencing a C function pointer produces a function
@@ -4609,8 +4682,23 @@ Private Function ParseSimpleUnaryValue( _
                 Return -1
             End If
             Dim operand As SimpleExpressionValue
-            If ParseSimpleUnaryValue(parser, operand, depth + 1, callableNames(), callableCount, _
-                                     parameterNames(), parameterAliases(), parameterTypes(), parameterCount) = 0 Then Return 0
+            ' The surrounding call's formal type does not change the C type of
+            ' a cast operand. In particular, L"" still needs wchar_t storage
+            ' before its explicit pointer cast is applied.
+            Dim previousTargetType As String = parser.targetType
+            parser.targetType = ""
+            If isPointer <> 0 AndAlso _
+               Mid(parser.sourceText, parser.position, 1) = "&" Then
+                ' Address-of-array lowering needs the explicit cast's pointer
+                ' type to preserve the C array address as an element pointer.
+                parser.targetType = castType
+            End If
+            Dim operandStatus As Long = ParseSimpleUnaryValue( _
+                parser, operand, depth + 1, callableNames(), callableCount, _
+                parameterNames(), parameterAliases(), parameterTypes(), _
+                parameterCount)
+            parser.targetType = previousTargetType
+            If operandStatus = 0 Then Return 0
             value.prelude = operand.prelude
             If castType = "void" Then
                 If parser.unevaluated = 0 Then
@@ -4755,6 +4843,24 @@ Private Function ParseSimpleUnaryValue( _
         Wend
         Dim identifier As String = Mid(parser.sourceText, start, parser.position - start)
         SkipCSpaces(parser.sourceText, parser.position)
+        If identifier = "__FUNCTION__" OrElse _
+           identifier = "__func__" OrElse _
+           identifier = "__PRETTY_FUNCTION__" Then
+            If parser.context = 0 OrElse _
+               parser.context->functionName = "" Then Return 0
+            ' GCC exposes these as function-local character arrays. Keep the
+            ' stable name in static literal storage so it can safely flow to
+            ' APIs expecting const char pointers, including variadic logging.
+            value.text = "StrPtr(!""" & _
+                parser.context->functionName & """)"
+            value.typeName = "Const ZString Ptr"
+            value.layoutType = value.typeName
+            value.storageType = value.typeName
+            value.isLValue = 0
+            value.isReadOnly = -1
+            value.arrayCount = Len(parser.context->functionName) + 1
+            Return -1
+        End If
         If identifier = "nullptr" AndAlso _
            SimpleVisibleValueIdentifier( _
                parser.translation[0], identifier, parameterNames(), _
@@ -4930,7 +5036,8 @@ Private Function ParseSimpleUnaryValue( _
             If fbField < 0 Then
                 Dim tailAccessorName As String = _
                     CBodyGenericFlexibleArrayAccessorName( _
-                        parser.translation[0], parser.catalog[0], cField)
+                        parser.translation[0], parser.catalog[0], cField, _
+                        fbRecord)
                 If tailAccessorName = "" Then
                     If parser.context <> 0 Then _
                         RecordSimpleBodyFailure(parser.context[0], _
@@ -5329,7 +5436,8 @@ Private Function ParseSimpleUnaryValue( _
                    InStr(operandType, " Ptr") = 0 AndAlso _
                    IsCBodyCallbackTypeInContext(parser.translation[0], operandType) = 0 AndAlso _
                    CBodyRecordSizeIsKnown( _
-                       parser.translation[0], parser.catalog[0], sourceRecord) = 0 Then
+                       parser.translation[0], parser.catalog[0], sourceRecord, _
+                       operandType) = 0 Then
                     Dim genericRecordSize As Long = 0
                     If parser.translation[0].target.profile = C2FB_TARGET_GENERIC Then
                         If operand.isArrayElementZero <> 0 AndAlso _
@@ -5837,6 +5945,9 @@ Private Function ParseSimpleUnaryValue( _
                 value.cRecord = "sqlite3.u1")
             Dim cField As Long = CBodyRecordFieldIndex( _
                 parser.translation[0], parser.catalog[0], value.cRecord, fieldName)
+            If cField < 0 Then _
+                cField = CBodyRecordFieldIndexForMappedFbRecord( _
+                    parser.translation[0], parser.catalog[0], owner, fieldName)
             If parser.translation[0].target.profile = C2FB_TARGET_SQLITE AndAlso _
                value.cRecord = "unixFileId" AndAlso _
                (Right(memberOwnerText, 8) = "->fileId" OrElse _
@@ -6000,7 +6111,8 @@ Private Function ParseSimpleUnaryValue( _
             If cField >= 0 AndAlso fieldIndex < 0 Then
                 Dim tailAccessorName As String = _
                     CBodyGenericFlexibleArrayAccessorName( _
-                        parser.translation[0], parser.catalog[0], cField)
+                        parser.translation[0], parser.catalog[0], cField, _
+                        owner)
                 If tailAccessorName <> "" Then
                     If memberOwnerIsPointer = 0 AndAlso value.isLValue = 0 Then _
                         Return 0
@@ -6023,6 +6135,7 @@ Private Function ParseSimpleUnaryValue( _
                     value.arraySourceName = ""
                     value.isArrayElementZero = 0
                     value.isIncompleteArray = -1
+                    value.isAddressAccessor = -1
                     value.cRecord = ""
                     value.isLValue = 0
                     value.isLayoutArray = 0
@@ -6222,6 +6335,7 @@ Private Function ParseSimpleUnaryValue( _
                 value.pointerToArrayElementCount
             Dim sourcePointerDepth As Long = 0
             Dim sourcePointerBase As String = sourcePointerType
+            value.isAddressAccessor = 0
             While Right(sourcePointerBase, 4) = " Ptr"
                 sourcePointerDepth += 1
                 sourcePointerBase = Left(sourcePointerBase, Len(sourcePointerBase) - 4)
@@ -6322,6 +6436,7 @@ Private Function ParseSimpleUnaryValue( _
                     value.arraySourceName = ""
                     value.isLayoutArray = 0
                     value.isArrayElementZero = 0
+                    value.isAddressAccessor = 0
                 Else
                     If usesMultidimensionalStorage <> 0 Then
                         ' Header-owned arrays retain their dimensions. Select
@@ -6361,6 +6476,9 @@ Private Function ParseSimpleUnaryValue( _
                     value.arrayElementType = elementType
                     value.isLayoutArray = 0
                     value.isArrayElementZero = 0
+                    ' C's row-array subscript decays to its first-element
+                    ' address. Taking the row's address keeps that same value.
+                    value.isAddressAccessor = -1
                 End If
                 value.isWholeCall = 0
                 Continue Do
@@ -6434,6 +6552,7 @@ Private Function ParseSimpleUnaryValue( _
                 value.isLayoutArray = 0
                 value.isPointerToArray = 0
                 value.pointerToArrayElementCount = 0
+                value.isAddressAccessor = -1
             Else
                 Dim arrayElementType As String = _
                     SimplePointeeType(sourcePointerType)
@@ -6864,7 +6983,12 @@ Private Function ApplySimpleAssignment( _
         If parser.context <> 0 Then _
             RecordSimpleBodyFailure(parser.context[0], _
                 "assignment-temporary-allocation-failed", _
-                "could not allocate an assignment temporary for " & targetType)
+                "could not allocate an assignment temporary for " & targetType & _
+                ", temporary count=" & _
+                Trim(Str(parser.context[0].temporarySerial)) & "/" & _
+                Trim(Str(MAX_EXPRESSION_TEMPORARIES)) & ", declaration bytes=" & _
+                Trim(Str(parser.context[0].temporaryDeclarationsLength)) & "/" & _
+                Trim(Str(MAX_TEMPORARY_DECLARATION_BYTES)))
         Return 0
     End If
     ' Freeze the converted right-hand side before storing it. Otherwise a
@@ -8721,6 +8845,112 @@ Private Function SimpleBooleanConversionExpression( _
     Return "IIf((" & expressionText & ") <> 0, 1, 0)"
 End Function
 
+Private Function NormalizeCNullRecordMemberAddress( _
+    ByVal inputExpression As String, _
+    ByRef outputExpression As String _
+) As Long
+    ' gperf represents string-pool offsets as addresses through a null pointer.
+    Dim expressionText As String = inputExpression
+    Dim normalizedText As String
+    Dim position As Long = 1
+    Dim changed As Long = 0
+
+    While position <= Len(expressionText)
+        If Asc(expressionText, position) <> Asc("&") Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+
+        Dim cursor As Long = position + 1
+        SkipCSpaces(expressionText, cursor)
+        If Mid(expressionText, cursor, 1) <> "(" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+        cursor += 1
+        SkipCSpaces(expressionText, cursor)
+        If Mid(expressionText, cursor, 1) <> "(" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+
+        cursor += 1
+        Dim typeStart As Long = cursor
+        Dim typeClose As Long = InStr(cursor, expressionText, ")")
+        If typeClose = 0 Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+        Dim pointerType As String = Trim(Mid( _
+            expressionText, typeStart, typeClose - typeStart))
+        If Right(pointerType, 1) <> "*" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+        Dim recordType As String = Trim( _
+            Left(pointerType, Len(pointerType) - 1))
+        If recordType = "" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+
+        cursor = typeClose + 1
+        SkipCSpaces(expressionText, cursor)
+        If Mid(expressionText, cursor, 1) <> "0" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+        cursor += 1
+        SkipCSpaces(expressionText, cursor)
+        If Mid(expressionText, cursor, 1) <> ")" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+        cursor += 1
+        SkipCSpaces(expressionText, cursor)
+        If Mid(expressionText, cursor, 2) <> "->" Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+        cursor += 2
+        SkipCSpaces(expressionText, cursor)
+        If cursor > Len(expressionText) OrElse _
+           IsIdentifierStart(Asc(expressionText, cursor)) = 0 Then
+            normalizedText &= Mid(expressionText, position, 1)
+            position += 1
+            Continue While
+        End If
+
+        Dim memberStart As Long = cursor
+        cursor += 1
+        While cursor <= Len(expressionText) AndAlso _
+              IsIdentifierPart(Asc(expressionText, cursor)) <> 0
+            cursor += 1
+        Wend
+        Dim memberName As String = Mid( _
+            expressionText, memberStart, cursor - memberStart)
+        normalizedText &= "__builtin_offsetof(" & recordType & ", " & memberName & ")"
+        position = cursor
+        changed = -1
+    Wend
+
+    If changed = 0 Then
+        outputExpression = inputExpression
+        Return 0
+    End If
+    outputExpression = normalizedText
+    Return -1
+End Function
+
 Private Function TranslateSimpleExpression( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -8739,6 +8969,10 @@ Private Function TranslateSimpleExpression( _
     outputExpression = ""
     hasBooleanOperator = 0
     hasFunctionCall = 0
+    Dim normalizedOffsetExpression As String
+    If NormalizeCNullRecordMemberAddress( _
+        inputExpression, normalizedOffsetExpression) <> 0 Then _
+        inputExpression = normalizedOffsetExpression
     Dim normalizedExpression As String
     If StripGnulibCountofArrayTypeCheck( _
         inputExpression, normalizedExpression) <> 0 Then _

@@ -284,6 +284,7 @@ Private Type C2fbBodyTranslationOptions
     includeHeaderInlineBodies As Long
     includeHeaderBodyNames As String
     includeIncludedCSourceBodies As Long
+    includeSourceBodyPatterns As String
     includeGlobalDefinitions As Long
     assertionsStripped As Long
     profileTimings As Long
@@ -383,6 +384,11 @@ Private Type C2fbFunctionScannerOptionsModel
     collectHeaderInlineBodies As Long
     includeHeaderBodyNames As String
     collectIncludedCSourceBodies As Long
+    includeSourceBodyPatterns As String
+    excludeProcedurePatterns As String
+    skipGlobalInitializerValues As Long
+    skipExcludedSourceContent As Long
+    excludeSourcePatterns As String
 End Type
 
 ' Internal scanner flags are derived from the request's named profile.
@@ -396,6 +402,11 @@ Private Type C2fbFunctionScannerSettingsModel
     collectHeaderInlineBodies As Long
     includeHeaderBodyNames As String
     collectIncludedCSourceBodies As Long
+    includeSourceBodyPatterns As String
+    excludeProcedurePatterns As String
+    skipGlobalInitializerValues As Long
+    skipExcludedSourceContent As Long
+    excludeSourcePatterns As String
     recognizeCLinkageBlocks As Long
     resetConditionalBranches As Long
 End Type

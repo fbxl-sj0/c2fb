@@ -21,6 +21,11 @@
         - C statement lowering, type mapping, or candidate-file output.
 '/
 
+Private Declare Sub AddGenericSourceBodyPattern( _
+    ByRef options As C2fbBodyTranslationOptions, _
+    ByVal sourcePattern As String _
+)
+
 Private Sub ParseC2fbGenericBodyOptions( _
     ByRef translation As C2fbTranslationContext, _
     ByRef request As C2fbGenericBodyInputModel _
@@ -42,6 +47,7 @@ Private Sub ParseC2fbGenericBodyOptions( _
     request.bodyRequest.translationOptions.includeHeaderInlineBodies = 0
     request.bodyRequest.translationOptions.includeHeaderBodyNames = ""
     request.bodyRequest.translationOptions.includeIncludedCSourceBodies = 0
+    request.bodyRequest.translationOptions.includeSourceBodyPatterns = ""
     request.bodyRequest.translationOptions.includeGlobalDefinitions = 0
     request.bodyRequest.translationOptions.profileTimings = 0
     request.bodyRequest.translationOptions.assumeSingleThreadedAtomics = 0
@@ -83,6 +89,19 @@ Private Sub ParseC2fbGenericBodyOptions( _
                 translation.genericC.policy, _
                 Mid(argumentText, Len("--exclude-proc=") + 1), _
                 C2FB_GENERIC_SYMBOL_EXCLUDE_PROCEDURE)
+        ElseIf argumentText = "--exclude-variable" Then
+            argumentIndex += 1
+            If argumentIndex >= expandedArguments.itemCount Then _
+                ReportError("--exclude-variable requires a C object identifier or pattern")
+            AddGenericSymbolExcludeInPolicy( _
+                translation.genericC.policy, expandedArguments.values(argumentIndex), _
+                C2FB_GENERIC_SYMBOL_EXCLUDE_VARIABLE)
+        ElseIf Left(argumentText, Len("--exclude-variable=")) = _
+               "--exclude-variable=" Then
+            AddGenericSymbolExcludeInPolicy( _
+                translation.genericC.policy, _
+                Mid(argumentText, Len("--exclude-variable=") + 1), _
+                C2FB_GENERIC_SYMBOL_EXCLUDE_VARIABLE)
         ElseIf argumentText = "--rename-proc-prefix" Then
             argumentIndex += 1
             If argumentIndex >= expandedArguments.itemCount Then _
@@ -277,6 +296,18 @@ Private Sub ParseC2fbGenericBodyOptions( _
                 ReportError("--include-header-inline-bodies must be 0 or 1")
             request.bodyRequest.translationOptions.includeHeaderInlineBodies = _
                 inlineValue
+        ElseIf argumentText = "--include-source-body" Then
+            argumentIndex += 1
+            If argumentIndex >= expandedArguments.itemCount Then _
+                ReportError("--include-source-body requires a source path pattern")
+            AddGenericSourceBodyPattern( _
+                request.bodyRequest.translationOptions, _
+                expandedArguments.values(argumentIndex))
+        ElseIf Left(argumentText, Len("--include-source-body=")) = _
+               "--include-source-body=" Then
+            AddGenericSourceBodyPattern( _
+                request.bodyRequest.translationOptions, _
+                Mid(argumentText, Len("--include-source-body=") + 1))
         ElseIf argumentText = "--include-included-c-source-bodies" Then
             request.bodyRequest.translationOptions.includeIncludedCSourceBodies = -1
             request.bodyRequest.translationOptions.sourceMapMode = _
@@ -349,6 +380,48 @@ Private Sub ParseC2fbGenericBodyOptions( _
 
     BuildC2fbCompilerOptions( _
         forwardedArguments, "cc", request.compilerName, request.compilerOptions)
+End Sub
+
+Private Const MAX_GENERIC_SOURCE_BODY_PATTERNS As Long = 64
+
+Private Sub AddGenericSourceBodyPattern( _
+    ByRef options As C2fbBodyTranslationOptions, _
+    ByVal sourcePattern As String _
+)
+    sourcePattern = Trim(sourcePattern)
+    If sourcePattern = "" OrElse Len(sourcePattern) > 4096 Then _
+        ReportError("--include-source-body patterns must contain 1 to 4096 characters")
+    For position As Long = 1 To Len(sourcePattern)
+        Dim currentByte As Long = Asc(sourcePattern, position)
+        If currentByte < 32 OrElse currentByte = 127 OrElse _
+           currentByte = Asc("|") Then _
+            ReportError("--include-source-body pattern contains a reserved character")
+#if defined(__FB_WIN32__) or defined(__FB_DOS__)
+        If currentByte = Asc(Chr(92)) Then _
+            Mid(sourcePattern, position, 1) = "/"
+#endif
+    Next
+
+    Dim patternCount As Long = 0
+    Dim patternStart As Long = 1
+    While patternStart <= Len(options.includeSourceBodyPatterns)
+        Dim patternEnd As Long = InStr( _
+            patternStart, options.includeSourceBodyPatterns, "|")
+        If patternEnd = 0 Then _
+            patternEnd = Len(options.includeSourceBodyPatterns) + 1
+        Dim existingPattern As String = Mid( _
+            options.includeSourceBodyPatterns, patternStart, _
+            patternEnd - patternStart)
+        patternCount += 1
+        If LCase(existingPattern) = LCase(sourcePattern) Then Exit Sub
+        patternStart = patternEnd + 1
+    Wend
+    If patternCount >= MAX_GENERIC_SOURCE_BODY_PATTERNS Then _
+        ReportError("too many --include-source-body patterns")
+    If options.includeSourceBodyPatterns <> "" Then _
+        options.includeSourceBodyPatterns &= "|"
+    options.includeSourceBodyPatterns &= sourcePattern
+    options.sourceMapMode = C2FB_SOURCE_MAP_PREPROCESSOR_MARKERS
 End Sub
 
 Private Function WriteGenericAtomicMutexShim(ByVal shimPath As String) As Long

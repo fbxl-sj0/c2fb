@@ -91,7 +91,8 @@ Private Function MapGenericHeaderCType( _
     ByRef parsedType As C2fbCTypeModel, _
     ByRef pointerCount As Long, ByRef isConst As Long, _
     ByVal pointerMappingPolicy As C2fbPointerMappingPolicy, _
-    ByVal allowIncompleteValue As Long = 0 _
+    ByVal allowIncompleteValue As Long = 0, _
+    ByVal allowFlexibleRecordValue As Long = 0 _
 ) As String
     pointerCount = 0
     isConst = 0
@@ -198,10 +199,18 @@ Private Function MapGenericHeaderCType( _
                    translation.genericC.header.headerTypeAliases(tagIndex).isForward <> 0 AndAlso _
                    allowIncompleteValue = 0 Then _
                     Return ""
-                If pointerCount = 0 AndAlso _
+                If pointerCount = 0 AndAlso allowFlexibleRecordValue = 0 AndAlso _
                    GenericHeaderTypeHasNonByteFlexibleTail( _
                        translation, typeWords, -1) <> 0 Then Return ""
-                baseType = tagAlias
+                If pointerCount > 0 AndAlso tagIndex >= 0 AndAlso _
+                   translation.genericC.header.headerTypeAliases( _
+                       tagIndex).isForward <> 0 Then
+                    ' Opaque C tags are safe in pointer fields because the
+                    ' C record layout is not required to store the address.
+                    baseType = "Any"
+                Else
+                    baseType = tagAlias
+                End If
             Else
                 If pointerCount = 0 AndAlso allowIncompleteValue <> 0 Then _
                     Return ""
@@ -224,11 +233,17 @@ Private Function MapGenericHeaderCType( _
                    translation.genericC.header.headerTypeAliases(aliasIndex).isForward <> 0 AndAlso _
                    allowIncompleteValue = 0 Then _
                     Return ""
-                If pointerCount = 0 AndAlso _
+                If pointerCount = 0 AndAlso allowFlexibleRecordValue = 0 AndAlso _
                    GenericHeaderTypeHasNonByteFlexibleTail( _
                        translation, typeWords, 0) <> 0 Then Return ""
                 If translation.genericC.header.headerTypeAliases(aliasIndex).isArray <> 0 Then
                     If pointerCount = 0 Then Return ""
+                    baseType = "Any"
+                ElseIf pointerCount > 0 AndAlso _
+                       GenericHeaderTypeAliasHasForwardTargetInHeader( _
+                           translation.genericC.header, aliasIndex) <> 0 Then
+                    ' Preserve pointer ABI while leaving unsupported record
+                    ' members opaque to body translation.
                     baseType = "Any"
                 Else
                     baseType = translation.genericC.header.headerTypeAliases(aliasIndex).freeBasicName
@@ -267,6 +282,30 @@ Private Function MapGenericHeaderCType( _
     Return resultType
 End Function
 
+Private Function MapBodyCTypeAliasReference( _
+    ByRef translation As C2fbTranslationContext, _
+    ByVal typeName As String, _
+    ByRef pointerCount As Long, _
+    ByRef isConst As Long _
+) As String
+    Dim sourceConst As Long = isConst
+    Dim aliasPointerCount As Long = 0
+    Dim aliasConst As Long = 0
+    Dim result As String = LookupCBodyTypeAliasInContext( _
+        translation, typeName, aliasPointerCount, aliasConst)
+    If result = "" Then Return ""
+
+    pointerCount += aliasPointerCount
+    If aliasPointerCount > 0 Then
+        ' A qualifier written on a pointer typedef applies to that pointer
+        ' object. Do not move it onto the pointee in FreeBASIC's type spelling.
+        isConst = aliasConst
+    Else
+        isConst = CInt(sourceConst <> 0 OrElse aliasConst <> 0) * -1
+    End If
+    Return result
+End Function
+
 Private Function MapBodyCType( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -301,7 +340,7 @@ Private Function MapBodyCType( _
         ' SDK typedef groups are not always represented as one C2FB alias.
     ElseIf translation.target.profile <> C2FB_TARGET_SQLITE AndAlso _
            IsSQLiteBodySpecificType(typeWords) <> 0 Then
-        baseType = LookupCBodyTypeAliasInContext( _
+        baseType = MapBodyCTypeAliasReference( _
             translation, typeWords, pointerCount, isConst)
         If baseType = "" Then _
             baseType = LookupCBodyRecordBindingInContext(translation, typeWords)
@@ -423,7 +462,7 @@ Private Function MapBodyCType( _
     Case "void *"
         baseType = "Any Ptr"
     Case Else
-        baseType = LookupCBodyTypeAliasInContext( _
+        baseType = MapBodyCTypeAliasReference( _
             translation, typeWords, pointerCount, isConst)
         If baseType = "" Then _
             baseType = LookupCBodyRecordBindingInContext(translation, typeWords)
@@ -531,7 +570,8 @@ Private Sub ResolveC2fbTypeModel( _
     ByVal mappingKind As C2fbTypeMappingKind = C2FB_TYPE_MAPPING_BODY, _
     ByVal recognitionPolicy As C2fbTypeRecognitionPolicy = _
         C2FB_TYPE_RECOGNITION_ALLOW_FALLBACK, _
-    ByVal allowIncompleteValue As Long = 0 _
+    ByVal allowIncompleteValue As Long = 0, _
+    ByVal allowFlexibleRecordValue As Long = 0 _
 )
     resolvedType.status = C2FB_TYPE_RESOLUTION_INVALID
     resolvedType.freeBasicType = ""
@@ -572,6 +612,11 @@ Private Sub ResolveC2fbTypeModel( _
         resolvedType.status = C2FB_TYPE_RESOLUTION_INVALID_OPTIONS
         Exit Sub
     End If
+    If allowFlexibleRecordValue <> 0 AndAlso _
+       mappingKind <> C2FB_TYPE_MAPPING_GENERIC_HEADER Then
+        resolvedType.status = C2FB_TYPE_RESOLUTION_INVALID_OPTIONS
+        Exit Sub
+    End If
     Dim parsedType As C2fbCTypeModel
     If ParseCTypeModel( _
         tokens(), firstToken, lastToken, parsedType) = 0 Then
@@ -586,7 +631,8 @@ Private Sub ResolveC2fbTypeModel( _
     If mappingKind = C2FB_TYPE_MAPPING_GENERIC_HEADER Then
         resolvedType.freeBasicType = MapGenericHeaderCType( _
             translation, parsedType, resolvedType.pointerCount, _
-            resolvedType.isConst, pointerMappingPolicy, allowIncompleteValue)
+            resolvedType.isConst, pointerMappingPolicy, allowIncompleteValue, _
+            allowFlexibleRecordValue)
     Else
         resolvedType.freeBasicType = MapBodyCType( _
             translation, catalog, parsedType, resolvedType.pointerCount, _

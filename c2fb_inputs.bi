@@ -44,6 +44,7 @@ Private Sub InitializeC2fbBodyTranslationOptions( _
     options.includeHeaderInlineBodies = 0
     options.includeHeaderBodyNames = ""
     options.includeIncludedCSourceBodies = 0
+    options.includeSourceBodyPatterns = ""
     options.assertionsStripped = 0
     options.assumeSingleThreadedAtomics = 0
     options.atomicMutexRuntime = 0
@@ -325,9 +326,9 @@ Private Function ReadC2fbCommandModel( _
             modeName, argumentCount, request.genericBodyRequest, errorMessage) = 0 Then
             If request.genericBodyRequest.bodyRequest.inputShape = _
                C2FB_BODY_INPUT_TREE Then
-                usageText = "usage: c2fb translate-simple-generic-tree-c source-directory output-directory [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--target-profile=generic|sqlite] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-header-body=Name ...] [--include-included-c-source-bodies] [--assume-zero-static-aggregates]"
+                usageText = "usage: c2fb translate-simple-generic-tree-c source-directory output-directory [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--target-profile=generic|sqlite] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--exclude-variable=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-header-body=Name ...] [--include-included-c-source-bodies] [--assume-zero-static-aggregates]"
             Else
-                usageText = "usage: c2fb translate-simple-generic-c input.c output.bas [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--target-profile=generic|sqlite] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-header-body=Name ...] [--include-included-c-source-bodies] [--assume-single-threaded-atomics] [--assume-zero-static-aggregates]"
+                usageText = "usage: c2fb translate-simple-generic-c input.c output.bas [@options.txt ...] [compiler] [preprocessor-options...] [--fb-source-directory=Dir] [--type-map=CName=FbType] [--target-profile=generic|sqlite] [--typedef-hint=CName] [--rename-proc=CName=FbName] [--rename-proc-prefix=Prefix] [--exclude-proc=Pattern ...] [--exclude-variable=Pattern ...] [--replacement-file=Rules.rpl] [--keep-unresolved] [--include-existing] [--include-header-inline-bodies] [--include-header-inline-body=Name ...] [--include-header-body=Name ...] [--include-included-c-source-bodies] [--assume-single-threaded-atomics] [--assume-zero-static-aggregates]"
             End If
             Return 0
         End If

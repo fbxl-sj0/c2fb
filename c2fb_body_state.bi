@@ -15,6 +15,7 @@
         - Match C labels using C's case-sensitive names.
         - Collect automatic declarations before executable statements.
         - Keep expression temporaries and const storage names procedure-local.
+        - Retain element widths for local pointers to C array typedefs.
         - Track alloca blocks through each procedure's return paths.
 
     This file intentionally does NOT contain:
@@ -71,11 +72,22 @@ Private Type SimpleBodyVolatileLocal
     volatileMask As Long
 End Type
 
+Private Type SimpleBodyPointerToArrayLocal
+    aliasName As String
+    elementType As String
+    elementCount As Long
+    isConst As Long
+End Type
+
 Private Type SimpleBodyContext
     functionName As String
     failureCode As String
     failureMessage As String
     declarations As String
+    ' Keep expression temporaries in a separately grown declaration buffer.
+    temporaryDeclarations As String
+    temporaryDeclarationsLength As Long
+    temporaryDeclarationsCapacity As Long
     ' Helpers emitted beside the C procedure that needs them.
     generatedBodyHelpers As String
     localSerial As Long
@@ -93,12 +105,76 @@ Private Type SimpleBodyContext
     localTypeNameCount As Long
     volatileLocals(0 To MAX_SIMPLE_VARIABLES - 1) As SimpleBodyVolatileLocal
     volatileLocalCount As Long
+    pointerToArrayLocals(Any) As SimpleBodyPointerToArrayLocal
+    pointerToArrayLocalCount As Long
     frameCount As Long
     frames(0 To MAX_BODY_NESTING - 1) As SimpleControlFrame
     labelCount As Long
     branchJump As Long
     labels(0 To MAX_BODY_LABELS - 1) As SimpleBodyLabel
 End Type
+
+Private Function RegisterSimpleBodyPointerToArrayLocal( _
+    ByRef context As SimpleBodyContext, ByVal aliasName As String, _
+    ByVal elementType As String, ByVal elementCount As Long, _
+    ByVal isConst As Long _
+) As Long
+    If aliasName = "" OrElse elementType = "" OrElse elementCount <= 0 OrElse _
+       context.pointerToArrayLocalCount >= MAX_SIMPLE_VARIABLES Then Return 0
+
+    For localIndex As Long = 0 To _
+        context.pointerToArrayLocalCount - 1
+        With context.pointerToArrayLocals(localIndex)
+            If .aliasName <> aliasName Then Continue For
+            Return CInt( _
+                .elementType = elementType AndAlso _
+                .elementCount = elementCount AndAlso _
+                .isConst = isConst) * -1
+        End With
+    Next
+
+    If context.pointerToArrayLocalCount = 0 Then
+        ReDim context.pointerToArrayLocals(0 To 15)
+    ElseIf context.pointerToArrayLocalCount > _
+           UBound(context.pointerToArrayLocals) Then
+        Dim nextCapacity As Long = _
+            (UBound(context.pointerToArrayLocals) + 1) * 2
+        If nextCapacity > MAX_SIMPLE_VARIABLES Then _
+            nextCapacity = MAX_SIMPLE_VARIABLES
+        If nextCapacity <= context.pointerToArrayLocalCount Then Return 0
+        ReDim Preserve context.pointerToArrayLocals(0 To nextCapacity - 1)
+    End If
+
+    With context.pointerToArrayLocals(context.pointerToArrayLocalCount)
+        .aliasName = aliasName
+        .elementType = elementType
+        .elementCount = elementCount
+        .isConst = isConst
+    End With
+    context.pointerToArrayLocalCount += 1
+    Return -1
+End Function
+
+Private Function LookupSimpleBodyPointerToArrayLocal( _
+    ByRef context As SimpleBodyContext, ByVal aliasName As String, _
+    ByRef elementType As String, ByRef elementCount As Long, _
+    ByRef isConst As Long _
+) As Long
+    elementType = ""
+    elementCount = 0
+    isConst = 0
+    If aliasName = "" Then Return 0
+    For localIndex As Long = context.pointerToArrayLocalCount - 1 To 0 Step -1
+        With context.pointerToArrayLocals(localIndex)
+            If .aliasName <> aliasName Then Continue For
+            elementType = .elementType
+            elementCount = .elementCount
+            isConst = .isConst
+            Return -1
+        End With
+    Next
+    Return 0
+End Function
 
 Private Sub RegisterSimpleBodyVolatileLocal( _
     ByRef context As SimpleBodyContext, ByVal aliasName As String, _

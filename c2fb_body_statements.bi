@@ -66,6 +66,16 @@ Declare Function ReadSimpleCStatement( _
     ByRef statementText As String _
 ) As Long
 
+Declare Function FindSimpleConditionalParts( _
+    ByVal sourceText As String, _
+    ByRef questionPosition As Long, _
+    ByRef colonPosition As Long _
+) As Long
+
+Declare Function StripSimpleOuterParentheses( _
+    ByVal sourceText As String _
+) As String
+
 Declare Function ParseSimpleSwitchStatement( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -1338,22 +1348,67 @@ Private Function TranslateSimpleAssertExpansionStatement( _
         statementText = RTrim(Left(statementText, Len(statementText) - 1))
     Dim argumentMarker As Long = InStr(statementText, "__assert_single_arg")
     Dim extensionMarker As Long = InStr(statementText, "__extension__")
-    If argumentMarker = 0 OrElse extensionMarker = 0 OrElse _
-       extensionMarker < argumentMarker Then Return 0
+    If extensionMarker = 0 OrElse _
+       (argumentMarker <> 0 AndAlso extensionMarker < argumentMarker) Then _
+        Return 0
 
-    Dim argumentOpen As Long = argumentMarker + Len("__assert_single_arg")
-    SkipCSpaces(statementText, argumentOpen)
-    If argumentOpen > Len(statementText) OrElse _
-       Asc(statementText, argumentOpen) <> Asc("(") Then _
+    Dim probedExpression As String
+    If argumentMarker <> 0 Then
+        Dim argumentOpen As Long = argumentMarker + Len("__assert_single_arg")
+        SkipCSpaces(statementText, argumentOpen)
+        If argumentOpen > Len(statementText) OrElse _
+           Asc(statementText, argumentOpen) <> Asc("(") Then _
+            Return RejectSimpleAssertExpansion( _
+                context, "assert expansion has no single-argument check")
+        Dim argumentEnd As Long = argumentOpen
+        If ScanSimpleExpressionGroup( _
+            statementText, argumentEnd, Asc("("), Asc(")")) = 0 Then _
+            Return RejectSimpleAssertExpansion( _
+                context, "assert single-argument check is malformed")
+        probedExpression = Trim(Mid( _
+            statementText, argumentOpen + 1, argumentEnd - argumentOpen - 2))
+    Else
+        ' Older glibc assert.h checks its argument with sizeof (expr ? 1 : 0).
+        ' The expression inside sizeof is not evaluated, but it must still
+        ' match the run-time condition before we lower the assertion branch.
+        Dim sizeofPosition As Long = InStr(statementText, "sizeof")
+        If sizeofPosition = 0 OrElse extensionMarker < sizeofPosition OrElse _
+           Right(CompactSimpleAssertExpression( _
+               Left(statementText, sizeofPosition - 1)), Len("(void)")) <> _
+               "(void)" Then Return 0
+        Dim sizeofOpen As Long = sizeofPosition + Len("sizeof")
+        SkipCSpaces(statementText, sizeofOpen)
+        If sizeofOpen > Len(statementText) OrElse _
+           Asc(statementText, sizeofOpen) <> Asc("(") Then _
+            Return RejectSimpleAssertExpansion( _
+                context, "assert sizeof check has no expression group")
+        Dim sizeofEnd As Long = sizeofOpen
+        If ScanSimpleExpressionGroup( _
+            statementText, sizeofEnd, Asc("("), Asc(")")) = 0 Then _
+            Return RejectSimpleAssertExpansion( _
+                context, "assert sizeof check is malformed")
+        Dim sizeofExpression As String = StripSimpleOuterParentheses(Trim(Mid( _
+            statementText, sizeofOpen + 1, sizeofEnd - sizeofOpen - 2)))
+        Dim questionPosition As Long
+        Dim colonPosition As Long
+        If FindSimpleConditionalParts( _
+            sizeofExpression, questionPosition, colonPosition) = 0 Then _
+            Return RejectSimpleAssertExpansion( _
+                context, "assert sizeof check is not a conditional expression")
+        Dim trueExpression As String = StripSimpleOuterParentheses(Trim(Mid( _
+            sizeofExpression, questionPosition + 1, _
+            colonPosition - questionPosition - 1)))
+        Dim falseExpression As String = StripSimpleOuterParentheses(Trim(Mid( _
+            sizeofExpression, colonPosition + 1)))
+        If CompactSimpleAssertExpression(trueExpression) <> "1" OrElse _
+           CompactSimpleAssertExpression(falseExpression) <> "0" Then _
+            Return RejectSimpleAssertExpansion( _
+                context, "assert sizeof check has unsupported conditional values")
+        probedExpression = Trim(Left(sizeofExpression, questionPosition - 1))
+    End If
+    If probedExpression = "" Then _
         Return RejectSimpleAssertExpansion( _
-            context, "assert expansion has no single-argument check")
-    Dim argumentEnd As Long = argumentOpen
-    If ScanSimpleExpressionGroup( _
-        statementText, argumentEnd, Asc("("), Asc(")")) = 0 Then _
-        Return RejectSimpleAssertExpansion( _
-            context, "assert single-argument check is malformed")
-    Dim probedExpression As String = Trim(Mid( _
-        statementText, argumentOpen + 1, argumentEnd - argumentOpen - 2))
+            context, "assert compile-time check has an empty condition")
 
     Dim blockOpen As Long = InStr(extensionMarker, statementText, "{")
     If blockOpen = 0 Then _
@@ -1381,8 +1436,10 @@ Private Function TranslateSimpleAssertExpansionStatement( _
     Dim conditionText As String = Trim(Mid( _
         statementText, conditionOpen + 1, conditionEnd - conditionOpen - 2))
     If conditionText = "" OrElse _
-       CompactSimpleAssertExpression(probedExpression) <> _
-       CompactSimpleAssertExpression(conditionText) Then _
+       CompactSimpleAssertExpression( _
+           StripSimpleOuterParentheses(probedExpression)) <> _
+       CompactSimpleAssertExpression( _
+           StripSimpleOuterParentheses(conditionText)) Then _
         Return RejectSimpleAssertExpansion( _
             context, "assert runtime condition does not match its compile-time check")
 
@@ -1972,6 +2029,9 @@ Private Function ParseSimpleCBlock( _
     End If
     position += 1
     Dim statementCount As Long = 0
+    Dim outputBuffer As String
+    Dim outputLength As Long = 0
+    Dim outputCapacity As Long = 0
     If PushSimpleBodyScope(context, symbolCount, localCount) = 0 Then Return 0
 
     While position <= Len(sourceText)
@@ -1979,7 +2039,11 @@ Private Function ParseSimpleCBlock( _
         If position > Len(sourceText) Then Return 0
         If Asc(sourceText, position) = Asc("}") Then
             position += 1
-            If statementCount = 0 Then outputText = indentText & "' empty C block"
+            If statementCount = 0 Then
+                outputText = indentText & "' empty C block"
+            Else
+                outputText = Left(outputBuffer, outputLength)
+            End If
             PopSimpleBodyScope(context, symbolCount, localCount)
             Return -1
         End If
@@ -1995,7 +2059,16 @@ Private Function ParseSimpleCBlock( _
                 "unsupported block statement: " & Left(Mid(sourceText, position), 240))
             Return 0
         End If
-        outputText &= IIf(statementCount = 0, "", Chr(10)) & statementText
+        Dim appendText As String = statementText
+        If statementCount > 0 Then appendText = Chr(10) & appendText
+        If AppendSimpleBodyTextBuffer( _
+            outputBuffer, outputLength, outputCapacity, appendText, _
+            MAX_TRANSLATED_BODY_BYTES) = 0 Then
+            RecordSimpleBodyFailure( _
+                context, "body-output-size-limit", _
+                "translated C block exceeds the 64 MiB output limit")
+            Return 0
+        End If
         statementCount += 1
         terminatesPaths = statementTerminates
     Wend

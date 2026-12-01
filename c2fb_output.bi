@@ -643,6 +643,14 @@ Private Sub FormatC2fbRecordBinding( _
                 tailAddress = "Cast(UByte Ptr, @(" & previousElement & ")) + (" & _
                     "SizeOf(" & previousElement & ") * " & _
                     Trim(Str(.zeroArrayPreviousArrayCount)) & ")"
+            ElseIf itemIndex > 0 AndAlso _
+                   recordBinding.items(itemIndex - 1).name = _
+                       .zeroArrayPreviousFieldName AndAlso _
+                   recordBinding.items(itemIndex - 1).isBitField <> 0 Then
+                ' FreeBASIC cannot take the address of a bitfield. For a byte
+                ' flexible tail, the packed Type ends at the same offset.
+                tailAddress = "Cast(UByte Ptr, c2fb_zero_array_record_ptr) + " & _
+                    "SizeOf(" & recordBinding.freeBasicName & ")"
             Else
                 tailAddress = "Cast(UByte Ptr, @((c2fb_zero_array_record_ptr)->" & _
                     .zeroArrayPreviousFieldName & ")) + SizeOf((" & _
@@ -652,6 +660,22 @@ Private Sub FormatC2fbRecordBinding( _
             WriteC2fbOutputLine(outputFile, "#define " & .zeroArrayAccessorName & _
                 "(c2fb_zero_array_record_ptr) Cast(" & elementPointerType & _
                 ", " & tailAddress & ")")
+            If InStr(LCase(recordBinding.freeBasicName), _
+                     "_c2fb_inline_") <> 0 Then
+                Dim inlineFieldName As String = .sourceName
+                If inlineFieldName = "" Then inlineFieldName = .name
+                Dim inlineAccessorName As String = _
+                    recordBinding.freeBasicName & "_" & _
+                    inlineFieldName & "_tail_ptr"
+                If inlineAccessorName <> .zeroArrayAccessorName Then
+                    ' Body conversion sees the generated inline Type as the
+                    ' field owner, so keep a matching alias for that access.
+                    WriteC2fbOutputLine( _
+                        outputFile, "#define " & inlineAccessorName & _
+                        "(c2fb_inline_record_ptr) " & _
+                        .zeroArrayAccessorName & "(c2fb_inline_record_ptr)")
+                End If
+            End If
         End With
     Next
     WriteC2fbOutputLine(outputFile, "")

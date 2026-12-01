@@ -649,14 +649,26 @@ Private Function CBodyFixedExternalArrayDimensions( _
         End If
 
         Dim numericBoundExpression As String = boundExpression
-        If translation.target.profile = C2FB_TARGET_GENERIC AndAlso _
-           ReplaceGenericEnumNamesWithIntegerValues( _
-                translation, boundExpression, numericBoundExpression) = 0 Then _
-            Return 0
+        If translation.target.profile = C2FB_TARGET_GENERIC Then
+            Dim replacedEnumExpression As String
+            If ReplaceGenericEnumNamesWithIntegerValues( _
+                translation, boundExpression, replacedEnumExpression) <> 0 Then
+                numericBoundExpression = replacedEnumExpression
+            End If
+        End If
         Dim dimensionCount As Long
-        If EvaluateSimpleArrayBound( _
-            numericBoundExpression, dimensionCount, MAX_GENERIC_ARRAY_COUNT) = 0 Then _
-            Return 0
+        Dim boundWasResolved As Long = EvaluateSimpleArrayBound( _
+            numericBoundExpression, dimensionCount, MAX_GENERIC_ARRAY_COUNT)
+        If boundWasResolved = 0 AndAlso _
+           translation.target.profile = C2FB_TARGET_GENERIC Then
+            ' External record arrays can use a cast around an enum expression
+            ' in their file-scope extent. The generic constant evaluator knows
+            ' how to remove C integer casts before resolving enum values.
+            boundWasResolved = EvaluateGenericBodyArrayBound( _
+                translation, boundExpression, dimensionCount, _
+                MAX_GENERIC_ARRAY_COUNT)
+        End If
+        If boundWasResolved = 0 Then Return 0
         If totalCount > (MAX_GENERIC_ARRAY_COUNT \ dimensionCount) Then Return 0
         totalCount *= dimensionCount
         dimensions(arrayRank) = dimensionCount
@@ -2546,6 +2558,10 @@ Private Sub IndexCBodyExternalObjectsFromDeclarations( _
                 itemTokens(), 0, itemTokenCount - 1, itemCommonType, _
                 sourceName, bindingOrder, itemCommonTypeTokenCount) = 0 Then _
                 Continue For
+            ' Ignore requested globals before parsing their initializers. Large
+            ' generated lookup tables otherwise dominate body object indexing.
+            If GenericVariableExcludedInPolicy( _
+                translation.genericC.policy, sourceName) <> 0 Then Continue For
 
             Dim pointerDepth As Long = 0
             Dim arrayDepth As Long = 0

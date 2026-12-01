@@ -1414,6 +1414,9 @@ Private Sub AppendGenericHeaderInlineFunctionEvents( _
     events() As C2fbGenericHeaderOccurrenceEventModel, _
     ByRef eventCount As Long _
 )
+    If GenericAllProceduresExcludedInPolicy( _
+        translation.genericC.policy) <> 0 Then Return
+
     Dim scanRequest As C2fbDeclarationScanRequestModel
     ConfigureC2fbFunctionBodyScanRequest( _
         scanRequest, preprocessedPath, sourcePath)
@@ -1421,6 +1424,8 @@ Private Sub AppendGenericHeaderInlineFunctionEvents( _
     scanRequest.options.sourceOriginPrecision = _
         C2FB_SOURCE_ORIGIN_LINES_AVAILABLE
     scanRequest.options.collectHeaderInlineBodies = -1
+    ConfigureGenericHeaderSourceSkipOptions( _
+        translation.genericC.policy, scanRequest.options)
 
     Dim scanner As C2fbFunctionScanner
     If OpenC2fbFunctionScanner(scanner, scanRequest) = 0 Then _
@@ -1458,6 +1463,9 @@ Private Sub WriteGenericHeaderInlineFunctionMacros( _
     outputNames() As String, ByRef outputNameCount As Long, _
     ByRef conversionSummary As C2fbConversionSummaryModel _
 )
+    If GenericAllProceduresExcludedInPolicy( _
+        translation.genericC.policy) <> 0 Then Return
+
     Dim scanRequest As C2fbDeclarationScanRequestModel
     ConfigureC2fbFunctionBodyScanRequest( _
         scanRequest, preprocessedPath, sourcePath)
@@ -1465,6 +1473,8 @@ Private Sub WriteGenericHeaderInlineFunctionMacros( _
     scanRequest.options.sourceOriginPrecision = _
         C2FB_SOURCE_ORIGIN_LINES_AVAILABLE
     scanRequest.options.collectHeaderInlineBodies = -1
+    ConfigureGenericHeaderSourceSkipOptions( _
+        translation.genericC.policy, scanRequest.options)
 
     Dim scanner As C2fbFunctionScanner
     If OpenC2fbFunctionScanner(scanner, scanRequest) = 0 Then _

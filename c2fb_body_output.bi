@@ -1074,6 +1074,23 @@ Private Function CBodyUsesCrtMemory( _
     Return 0
 End Function
 
+Private Sub RememberCBodyProcedureDeclaration( _
+    ByRef declarationNames As C2fbNameSetModel, _
+    ByRef procedureBinding As C2fbProcedureBindingModel _
+)
+    Dim names(0 To 2) As String
+    names(0) = procedureBinding.freeBasicName
+    names(1) = procedureBinding.cName
+    names(2) = procedureBinding.linkName
+    For nameIndex As Long = 0 To UBound(names)
+        If names(nameIndex) = "" OrElse _
+           C2fbNameSetContains(declarationNames, names(nameIndex)) <> 0 Then _
+            Continue For
+        If AddC2fbNameSet(declarationNames, names(nameIndex)) = 0 Then _
+            ReportError("body declaration index exceeds its configured limit")
+    Next
+End Sub
+
 Private Sub WriteCandidateIncludes( _
     ByRef translation As C2fbTranslationContext, _
     ByRef catalog As C2fbProjectCatalog, _
@@ -1596,6 +1613,20 @@ Private Sub WriteCBodyDeclarations( _
         WriteC2fbOutputLine(outputFile, "    Return value")
         WriteC2fbOutputLine(outputFile, "End Function")
     End If
+    Dim candidateDefinitionNames As C2fbNameSetModel
+    ResetC2fbNameSet(candidateDefinitionNames)
+    For candidateIndex As Long = 0 To candidateCount - 1
+        If C2fbBodyCandidateWillBeEmitted( _
+            candidates(candidateIndex)) = 0 Then Continue For
+        If AddC2fbNameSet( _
+            candidateDefinitionNames, candidates(candidateIndex).name) = 0 Then _
+            ReportError("candidate definition index exceeds its configured limit")
+        If candidates(candidateIndex).procedureBinding.freeBasicName <> "" AndAlso _
+           AddC2fbNameSet( _
+               candidateDefinitionNames, _
+               candidates(candidateIndex).procedureBinding.freeBasicName) = 0 Then _
+            ReportError("candidate definition index exceeds its configured limit")
+    Next
     For i As Long = 0 To candidateCount - 1
         If candidates(i).duplicate <> 0 OrElse _
            (candidates(i).source <> "" AndAlso _
@@ -1606,12 +1637,61 @@ Private Sub WriteCBodyDeclarations( _
             C2fbNameSetContains( _
                 includedDeclarationNames, _
                 candidates(i).procedureBinding.freeBasicName) <> 0) Then Continue For
-        If candidates(i).source = "" Then
+        Dim isAcceptedCandidate As Long = _
+            C2fbBodyCandidateWillBeEmitted(candidates(i))
+        Dim isReferenced As Long = 0
+        If isAcceptedCandidate <> 0 Then
+            ' FreeBASIC requires a Declare when an earlier candidate calls a
+            ' C function whose translated definition appears later in the
+            ' module. Keep ordinary source order while declaring only those
+            ' forward references.
+            For callerIndex As Long = 0 To i - 1
+                If C2fbBodyCandidateWillBeEmitted( _
+                    candidates(callerIndex)) = 0 Then Continue For
+                If CBodyUsesProcedure( _
+                       candidates(callerIndex).source, candidates(i).name) <> 0 OrElse _
+                   CBodyUsesProcedure( _
+                       candidates(callerIndex).source, _
+                       candidates(i).procedureBinding.freeBasicName) <> 0 Then
+                    isReferenced = -1
+                    Exit For
+                End If
+            Next
+            If isReferenced = 0 Then
+                For objectIndex As Long = 0 To _
+                    translation.body.externalObjectCount - 1
+                    With translation.body.externalObjects(objectIndex)
+                        If .isDefinition = 0 OrElse .isAmbiguous <> 0 OrElse _
+                           .isReused <> 0 OrElse .initializerText = "" Then _
+                            Continue For
+                        If CBodyUsesIdentifier( _
+                               .initializerText, candidates(i).name) <> 0 OrElse _
+                           CBodyUsesIdentifier( _
+                               .initializerText, _
+                               candidates(i).procedureBinding.freeBasicName) <> 0 Then
+                            isReferenced = -1
+                            Exit For
+                        End If
+                    End With
+                Next
+            End If
+            If isReferenced = 0 Then Continue For
+        Else
+            If candidates(i).source <> "" Then Continue For
+            ' A dependency placeholder can coexist with an accepted body in
+            ' this C file. The body owns that symbol, so do not emit a second
+            ' Declare for a procedure that is already defined in this module.
+            If C2fbNameSetContains( _
+                   candidateDefinitionNames, candidates(i).name) <> 0 OrElse _
+               (candidates(i).procedureBinding.freeBasicName <> "" AndAlso _
+                C2fbNameSetContains(candidateDefinitionNames, _
+                    candidates(i).procedureBinding.freeBasicName) <> 0) Then _
+                Continue For
             If keepUnresolvedDependencies = 0 OrElse _
                candidates(i).procedureBinding.freeBasicName = "" OrElse _
                candidates(i).procedureBinding.cName = "" OrElse _
                candidates(i).procedureBinding.returnType = "" Then Continue For
-            Dim isReferenced As Long = 0
+            isReferenced = 0
             For callerIndex As Long = 0 To candidateCount - 1
                 If callerIndex = i OrElse _
                    C2fbBodyCandidateWillBeEmitted(candidates(callerIndex)) = 0 Then _
@@ -1632,6 +1712,8 @@ Private Sub WriteCBodyDeclarations( _
         Dim unresolvedBinding As C2fbProcedureBindingModel = _
             candidates(i).procedureBinding
         EmitProcedureBinding(outputFile, unresolvedBinding)
+        RememberCBodyProcedureDeclaration( _
+            includedDeclarationNames, unresolvedBinding)
     Next
     For p As Long = 0 To translation.symbolTable.symbolCount - 1
         With translation.symbolTable.symbols(p)
@@ -1716,16 +1798,18 @@ Private Sub WriteCBodyDeclarations( _
             procedureBinding.isSub = CInt(.body.returnType = "void") * -1
             procedureBinding.isPrivate = CInt(.body.isStatic <> 0) * -1
             EmitProcedureBinding(outputFile, procedureBinding)
+            RememberCBodyProcedureDeclaration( _
+                includedDeclarationNames, procedureBinding)
         End With
     Next
 
     For p As Long = 0 To translation.symbolTable.symbolCount - 1
         With translation.symbolTable.symbols(p)
-            If .body.isExternal = 0 OrElse .body.isAmbiguous <> 0 OrElse _
-               .ambiguous <> 0 Then Continue For
+            If .body.isAmbiguous <> 0 OrElse .ambiguous <> 0 Then Continue For
             Dim freeBasicName As String = _
                 CBodySymbolFreeBasicName(translation, catalog, p)
-            ' A selected inline body replaces the same C external symbol.
+            ' Keep a prototype when this batch omits a referenced local helper.
+            ' A selected body replaces the same C symbol.
             Dim hasCandidateDefinition As Long = 0
             For candidateIndex As Long = 0 To candidateCount - 1
                 If C2fbBodyCandidateWillBeEmitted( _
@@ -1822,6 +1906,8 @@ Private Sub WriteCBodyDeclarations( _
             procedureBinding.isSub = CInt(.body.returnType = "void") * -1
             procedureBinding.isPrivate = CInt(.body.isStatic <> 0) * -1
             EmitProcedureBinding(outputFile, procedureBinding)
+            RememberCBodyProcedureDeclaration( _
+                includedDeclarationNames, procedureBinding)
         End With
     Next
 

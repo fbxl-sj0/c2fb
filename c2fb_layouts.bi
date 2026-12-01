@@ -687,9 +687,54 @@ Private Function CBodyRecordHasUnmeasuredFlexibleTail( _
     Return 0
 End Function
 
+Private Function FbBodyRecordHasFlexibleTailStorage( _
+    ByRef catalog As C2fbProjectCatalog, ByVal freeBasicType As String _
+) As Long
+    If freeBasicType = "" Then Return 0
+    Dim ownerName As String = ResolveFbBodyRecordOwner( _
+        catalog, freeBasicType)
+    If ownerName = "" Then Return 0
+    For fieldIndex As Long = 0 To catalog.bodyFieldCount - 1
+        With catalog.bodyFields(fieldIndex)
+            If LCase(.ownerName) <> LCase(ownerName) Then Continue For
+            If Left(LCase(.name), Len("_c2fb_")) = "_c2fb_" AndAlso _
+               Right(LCase(.name), Len("_flex_storage")) = "_flex_storage" Then _
+                Return -1
+        End With
+    Next
+    Return 0
+End Function
+
+Private Function CBodyFreeBasicRecordHasUnmeasuredFlexibleTail( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef catalog As C2fbProjectCatalog, ByVal freeBasicType As String _
+) As Long
+    If freeBasicType = "" Then Return 0
+    Dim resolvedFbOwner As String = ResolveFbBodyRecordOwner( _
+        catalog, freeBasicType)
+    If resolvedFbOwner = "" Then Return 0
+    For fieldIndex As Long = 0 To translation.body.recordFieldCount - 1
+        With translation.body.recordFields(fieldIndex)
+            If .isArray = 0 OrElse _
+               (.arrayBound <> "" AndAlso .arrayBound <> "0") Then Continue For
+            If .pointerCount = 0 AndAlso _
+               (LCase(.sourceType) = "char" OrElse _
+                LCase(.sourceType) = "unsigned char") Then Continue For
+            Dim mappedFbType As String = MappedFbBodyRecord( _
+                translation, catalog, .ownerName)
+            If mappedFbType = "" Then Continue For
+            If LCase(ResolveFbBodyRecordOwner( _
+                catalog, mappedFbType)) = LCase(resolvedFbOwner) Then _
+                Return -1
+        End With
+    Next
+    Return 0
+End Function
+
 Private Function CBodyRecordSizeIsKnown( _
     ByRef translation As C2fbTranslationContext, _
-    ByRef catalog As C2fbProjectCatalog, ByVal sourceName As String _
+    ByRef catalog As C2fbProjectCatalog, ByVal sourceName As String, _
+    ByVal freeBasicType As String = "" _
 ) As Long
     For bindingIndex As Long = 0 To translation.body.recordBindingCount - 1
         With translation.body.recordBindings(bindingIndex)
@@ -699,6 +744,14 @@ Private Function CBodyRecordSizeIsKnown( _
                .sourceName = sourceName Then Return -1
         End With
     Next
+    If translation.target.profile <> C2FB_TARGET_SQLITE Then
+        ' A generated type map can point to a layout with a synthetic
+        ' flexible-tail field. That placeholder is not part of C sizeof.
+        If FbBodyRecordHasFlexibleTailStorage( _
+            catalog, freeBasicType) <> 0 Then Return 0
+        If CBodyFreeBasicRecordHasUnmeasuredFlexibleTail( _
+            translation, catalog, freeBasicType) <> 0 Then Return 0
+    End If
     If GenericTypeOverrideInPolicy( _
         translation.genericC.policy, sourceName) <> "" Then
         ' An explicit type map is a caller assertion that this C record uses
@@ -706,6 +759,12 @@ Private Function CBodyRecordSizeIsKnown( _
         Return CInt(MappedFbBodyRecord(translation, catalog, sourceName) <> "")
     End If
     If translation.target.profile <> C2FB_TARGET_SQLITE Then
+        ' FreeBASIC stores an alignment placeholder where C has a flexible
+        ' array member. That storage is not part of the C record's sizeof.
+        If FbBodyRecordHasFlexibleTailStorage( _
+            catalog, freeBasicType) <> 0 Then Return 0
+        If CBodyFreeBasicRecordHasUnmeasuredFlexibleTail( _
+            translation, catalog, freeBasicType) <> 0 Then Return 0
         If CBodyRecordHasUnmeasuredFlexibleTail( _
             translation, sourceName) <> 0 Then Return 0
         Return CInt(MappedFbBodyRecord(translation, catalog, sourceName) <> "")

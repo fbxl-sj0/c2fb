@@ -472,6 +472,60 @@ Private Sub WriteGenericTypedefExpansionReportInPolicy( _
     Next
 End Sub
 
+Private Sub WriteGenericHeaderTypeNameReport( _
+    ByRef translation As C2fbTranslationContext, _
+    ByRef outputFile As C2fbGeneratedFileOutputModel _
+)
+    Dim generatedPrefix As String = _
+        translation.genericC.policy.generatedNamePrefix
+    If generatedPrefix = "" Then generatedPrefix = "c2fb_"
+
+    For aliasIndex As Long = 0 To _
+        translation.genericC.header.headerTypeAliasCount - 1
+        With translation.genericC.header.headerTypeAliases(aliasIndex)
+            If .emitted = 0 OrElse .sourceName = "" OrElse _
+               .freeBasicName = "" OrElse _
+               IsIdentifierToken(.sourceName) = 0 OrElse _
+               IsIdentifierToken(.freeBasicName) = 0 OrElse _
+               .freeBasicName = generatedPrefix & .sourceName Then Continue For
+            Dim namespaceName As String = "typedef"
+            If .isTag <> 0 Then namespaceName = "tag"
+            WriteC2fbOutputLine(outputFile, _
+                "' c2fb " & namespaceName & " type map: " & _
+                .sourceName & "=" & .freeBasicName)
+        End With
+    Next
+
+    For declarationIndex As Long = 0 To _
+        translation.sourceUnit.declarationCount - 1
+        With translation.sourceUnit.declarations(declarationIndex)
+            If .entryKind <> C2FB_DECLARATION_RECORD OrElse _
+               declarationIndex >= _
+                   translation.genericC.header.recordPlanCount Then Continue For
+            Dim plan As C2fbGenericRecordPlanModel = _
+                translation.genericC.header.recordPlans(declarationIndex)
+            If plan.isSupported = 0 Then Continue For
+            If .recordTag <> "" AndAlso plan.freeBasicName <> "" AndAlso _
+               plan.freeBasicName <> generatedPrefix & .recordTag Then
+                WriteC2fbOutputLine(outputFile, _
+                    "' c2fb tag type map: " & .recordTag & "=" & _
+                    plan.freeBasicName)
+            End If
+            If .recordAlias <> "" Then
+                Dim aliasName As String = plan.aliasFreeBasicName
+                If aliasName = "" AndAlso .recordAlias = .recordTag Then _
+                    aliasName = plan.freeBasicName
+                If aliasName <> "" AndAlso _
+                   aliasName <> generatedPrefix & .recordAlias Then
+                    WriteC2fbOutputLine(outputFile, _
+                        "' c2fb typedef type map: " & .recordAlias & "=" & _
+                        aliasName)
+                End If
+            End If
+        End With
+    Next
+End Sub
+
 Private Sub ReportUnusedGenericArraySizeOverridesInPolicy( _
     ByRef policy As C2fbGenericCPolicyModel, _
     ByRef outputFile As C2fbGeneratedFileOutputModel _
@@ -588,6 +642,8 @@ Private Sub ConvertGenericHeaderFile( _
         C2FB_SOURCE_MAP_PREPROCESSOR_MARKERS
     declarationScan.options.collectLibraryPragmas = _
         C2FB_LIBRARY_PRAGMAS_COLLECT
+    ConfigureGenericHeaderSourceSkipOptions( _
+        translation.genericC.policy, declarationScan.options)
     If CollectC2fbDeclarationsInSourceUnit( _
         translation.sourceUnit, declarationScan) = 0 Then Return
     ReportGenericHeaderStageTiming( _
@@ -859,6 +915,10 @@ Private Sub ConvertGenericHeaderFile( _
     PrepareGenericHeaderForwardDeclarations( _
         translation, typeNames(), typeNameCount, _
         outputNames(), outputNameCount, -1)
+    ' The forward pass can replace a typedef's FreeBASIC name with an opaque
+    ' tag alias. Revalidate fields so stored record layouts use that final name.
+    ValidateGenericHeaderRecordLayouts( _
+        translation, catalog, outputNames(), outputNameCount)
     ReportGenericHeaderStageTiming( _
         translation.genericC.header.verbosityLevel, _
         "trailing declarator and forward preparation", stageStartedAt)
@@ -965,6 +1025,7 @@ Private Sub ConvertGenericHeaderFile( _
         translation.genericC.policy, fileOutput)
     WriteGenericSymbolRenameReportInPolicy(translation.genericC.policy, fileOutput)
     WriteGenericTypedefExpansionReportInPolicy(translation.genericC.policy, fileOutput)
+    WriteGenericHeaderTypeNameReport(translation, fileOutput)
     ReportGenericHeaderStageTiming( _
         translation.genericC.header.verbosityLevel, _
         "helper and report emission", stageStartedAt)

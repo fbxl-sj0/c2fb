@@ -62,6 +62,9 @@ Private Function TranslateStructuredBody( _
     Dim position As Long = 1
     Dim statementCount As Long = 0
     Dim finalStatementTerminates As Long = 0
+    Dim translatedBodyBuffer As String
+    Dim translatedBodyLength As Long = 0
+    Dim translatedBodyCapacity As Long = 0
     While position <= Len(bodyText)
         SkipCSpaces(bodyText, position)
         If position > Len(bodyText) Then Exit While
@@ -86,7 +89,20 @@ Private Function TranslateStructuredBody( _
             End If
             Return 0
         End If
-        translatedBody &= IIf(statementCount = 0, "", Chr(10)) & statementText
+        Dim appendText As String = statementText
+        If statementCount > 0 Then appendText = Chr(10) & appendText
+        If AppendSimpleBodyTextBuffer( _
+            translatedBodyBuffer, translatedBodyLength, _
+            translatedBodyCapacity, appendText, _
+            MAX_TRANSLATED_BODY_BYTES) = 0 Then
+            RecordSimpleBodyFailure( _
+                context, "body-output-size-limit", _
+                "translated C function exceeds the 64 MiB output limit")
+            ReportC2fbRejected( _
+                translation, functionName, context.failureCode, _
+                context.failureMessage)
+            Return 0
+        End If
         statementCount += 1
         finalStatementTerminates = statementTerminates
     Wend
@@ -98,13 +114,40 @@ Private Function TranslateStructuredBody( _
             Return 0
         End If
     Next
-    If statementCount = 0 Then translatedBody = "    ' empty C function body"
+    If statementCount = 0 Then
+        translatedBody = "    ' empty C function body"
+    Else
+        translatedBody = Left(translatedBodyBuffer, translatedBodyLength)
+    End If
     If returnType <> "void" AndAlso finalStatementTerminates = 0 Then
         If functionName = "main" AndAlso returnType = "c2fb_c_int" Then
             ' C specifies an implicit return value of zero when main reaches
             ' the end of its body without an explicit return statement.
             If translatedBody <> "" Then translatedBody &= Chr(10)
             translatedBody &= "    Return 0"
+        ElseIf context.labelCount > 0 AndAlso _
+               InStr(translatedBody, "Goto ") <> 0 Then
+            Dim fallthroughValue As String
+            If InStr(returnType, " Ptr") <> 0 OrElse _
+               IsCBodyCallbackTypeInContext(translation, returnType) <> 0 Then
+                fallthroughValue = "CPtr(" & returnType & ", 0)"
+            ElseIf CBodyRecordName(translation, catalog, returnType) = "" AndAlso _
+                   SimpleArithmeticKind(catalog, returnType) <> 0 Then
+                fallthroughValue = "Cast(" & returnType & ", 0)"
+            End If
+            If fallthroughValue <> "" Then
+                ' C makes falling off a non-void function undefined. A
+                ' deterministic zero path lets the translator accept a goto
+                ' that branches to a later return without changing any
+                ' defined C execution path.
+                If translatedBody <> "" Then translatedBody &= Chr(10)
+                translatedBody &= "    Return " & fallthroughValue
+            Else
+                ReportC2fbRejected(translation, _
+                    functionName, "missing-return", _
+                    "final path is not known to return")
+                Return 0
+            End If
         Else
             ReportC2fbRejected(translation, _
                 functionName, "missing-return", _
@@ -117,8 +160,12 @@ Private Function TranslateStructuredBody( _
         If translatedBody <> "" Then translatedBody &= Chr(10)
         translatedBody &= SimpleAllocaCleanupText(context, "    ")
     End If
-    If context.declarations <> "" Then _
-        translatedBody = context.declarations & Chr(10) & translatedBody
+    Dim declarationText As String = context.declarations
+    If context.temporaryDeclarationsLength > 0 Then _
+        declarationText &= Left(context.temporaryDeclarations, _
+                                context.temporaryDeclarationsLength)
+    If declarationText <> "" Then _
+        translatedBody = declarationText & Chr(10) & translatedBody
     generatedBodyHelpers = context.generatedBodyHelpers
     Return -1
 End Function
